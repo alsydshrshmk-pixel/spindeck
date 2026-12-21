@@ -199,30 +199,39 @@ struct DownloaderView: View {
     private func albumatyResultRow(_ song: AlbumatySongResult) -> some View {
         let isThisBusy = downloader.isBusy && downloader.activeAlbumatyID == song.id
         return HStack(spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.green.opacity(0.32), Color.cyan.opacity(0.28)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 46, height: 46)
-                Image(systemName: "music.note")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(.white)
+            Group {
+                if let artURL = song.artworkURL {
+                    AsyncImage(url: artURL) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().scaledToFill()
+                        default:
+                            albumatyPlaceholderIcon
+                        }
+                    }
+                } else {
+                    albumatyPlaceholderIcon
+                }
             }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title)
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                Text("Albumaty • Direct MP3 + auto cover")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.green.opacity(0.9))
-                    .lineLimit(1)
+                if let artist = song.artist, !artist.isEmpty {
+                    Text(artist)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.green.opacity(0.95))
+                        .lineLimit(1)
+                } else {
+                    Text("Albumaty • Loading singer...")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.green.opacity(0.75))
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 4)
@@ -256,6 +265,19 @@ struct DownloaderView: View {
             RoundedRectangle(cornerRadius: 13)
                 .stroke(Color.green.opacity(0.28), lineWidth: 0.8)
         )
+    }
+
+    private var albumatyPlaceholderIcon: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color.green.opacity(0.32), Color.cyan.opacity(0.28)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: "music.note")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundColor(.white)
+        }
     }
 
     private func searchResultRow(_ track: SongSearchResult) -> some View {

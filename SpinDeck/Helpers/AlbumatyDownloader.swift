@@ -16,6 +16,8 @@ struct AlbumatySongResult: Identifiable, Equatable {
     let id: String
     let title: String
     let pageURL: URL
+    var artist: String? = nil
+    var artworkURL: URL? = nil
 }
 
 struct ResolvedAudioLink {
@@ -112,6 +114,14 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
                 self.searchStatusMessage = "No matches found. Try typing the Arabic song title (e.g. تملي معاك) or use Direct Link."
             } else if direct.isEmpty && !official.isEmpty {
                 self.searchStatusMessage = "Tip: Albumaty indexes Arabic song titles. If a download isn't found, search the song name in Arabic (e.g. تملي معاك)."
+            }
+
+            // Enrich Albumaty results in parallel with real singer name & cover art
+            if !direct.isEmpty {
+                let enriched = await Self.enrichAlbumatyResults(direct)
+                if self.lastSearchQuery == trimmed {
+                    self.albumatyResults = enriched
+                }
             }
         }
     }
@@ -461,40 +471,114 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             return a.title.count < b.title.count
         }
 
-        // Inspect top 4 candidate song pages and prefer one whose artist/title matches (token OR phonetic!)
-        var bestResolved: ResolvedAudioLink?
-        for cand in ranked.prefix(4) {
-            if let resolved = try? await resolveAudioLink(from: cand.pageURL) {
-                if bestResolved == nil {
-                    bestResolved = resolved
+        // Inspect top 8 candidate song pages concurrently and REQUIRE a verified artist match
+        // so songs sharing the same title never silently download the wrong singer!
+        let topCandidates = Array(ranked.prefix(8))
+        let resolvedList: [ResolvedAudioLink] = await withTaskGroup(of: ResolvedAudioLink?.self) { group in
+            for cand in topCandidates {
+                group.addTask {
+                    try? await Self.resolveAudioLink(from: cand.pageURL)
                 }
-                let pageArtist = resolved.initialArtist ?? ""
-                let pageArtistTokens = iTunesMetadataService.normalizedTokens(pageArtist)
-                let artistMatch = (!artistTokens.isEmpty && !pageArtistTokens.isEmpty &&
-                    iTunesMetadataService.tokenOverlap(artistTokens, pageArtistTokens) >= 0.4) ||
-                    (!pageArtist.isEmpty && iTunesMetadataService.phoneticSimilarity(track.artist, pageArtist) >= 0.65)
-                if artistMatch {
-                    return resolved
-                }
-                // If user picked an English iTunes item from an Arabic rawQuery, exact title match wins
-                if !rawTokens.isEmpty {
-                    let pageTitleTokens = iTunesMetadataService.normalizedTokens(resolved.initialTitle)
-                    if iTunesMetadataService.tokenOverlap(rawTokens, pageTitleTokens) >= 0.85 {
-                        return resolved
-                    }
-                }
+            }
+            var collected: [ResolvedAudioLink] = []
+            for await item in group {
+                if let item { collected.append(item) }
+            }
+            return collected
+        }
+
+        // Score every resolved page strictly on artist similarity + title similarity
+        var bestMatch: (resolved: ResolvedAudioLink, score: Double)?
+        for resolved in resolvedList {
+            let pageArtist = resolved.initialArtist ?? ""
+            guard !pageArtist.isEmpty else { continue }
+
+            let pageArtistTokens = iTunesMetadataService.normalizedTokens(pageArtist)
+            let tokenArtistSim = (!artistTokens.isEmpty && !pageArtistTokens.isEmpty)
+                ? iTunesMetadataService.tokenOverlap(artistTokens, pageArtistTokens)
+                : 0.0
+            let phoneticArtistSim = iTunesMetadataService.phoneticSimilarity(track.artist, pageArtist)
+            let artistSim = max(tokenArtistSim, phoneticArtistSim)
+
+            // Reject any page belonging to a different artist
+            guard artistSim >= 0.62 else { continue }
+
+            let titleSim = candidateTitleScore(resolved.initialTitle, rawTokens: rawTokens, titleTokens: titleTokens)
+            let totalScore = artistSim * 0.65 + titleSim * 0.35
+            if bestMatch == nil || totalScore > bestMatch!.score {
+                bestMatch = (resolved, totalScore)
             }
         }
 
-        if let bestResolved {
-            return bestResolved
+        if let bestMatch {
+            return bestMatch.resolved
         }
 
         throw NSError(
             domain: "SpinDeckDL",
             code: -404,
-            userInfo: [NSLocalizedDescriptionKey: "Found song pages on Albumaty for \"\(track.title)\", but couldn't extract a playable MP3 link. Try Direct Link."]
+            userInfo: [NSLocalizedDescriptionKey: "Multiple songs match \"\(track.title)\", but none matched artist \"\(track.artist)\". Pick the exact singer directly from the green Albumaty list above!"]
         )
+    }
+
+    /// Concurrently fetches singer name (`og:audio:artist`) and cover thumbnail (`og:image`)
+    /// for each Albumaty search result so duplicate song titles are clearly separated.
+    static func enrichAlbumatyResults(_ items: [AlbumatySongResult]) async -> [AlbumatySongResult] {
+        let targets = Array(items.prefix(12))
+        let enrichedMap: [String: (artist: String?, artworkURL: URL?)] = await withTaskGroup(of: (String, String?, URL?).self) { group in
+            for item in targets {
+                group.addTask {
+                    let meta = await Self.fetchAlbumatyPreviewMeta(from: item.pageURL)
+                    return (item.id, meta.artist, meta.artworkURL)
+                }
+            }
+            var map: [String: (artist: String?, artworkURL: URL?)] = [:]
+            for await (id, artist, art) in group {
+                map[id] = (artist, art)
+            }
+            return map
+        }
+
+        return items.map { item in
+            guard let extra = enrichedMap[item.id] else { return item }
+            var copy = item
+            if let a = extra.artist, !a.isEmpty { copy.artist = a }
+            if let img = extra.artworkURL { copy.artworkURL = img }
+            return copy
+        }
+    }
+
+    private static func fetchAlbumatyPreviewMeta(from url: URL) async -> (artist: String?, artworkURL: URL?) {
+        var request = URLRequest(url: url)
+        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("ar,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.timeoutInterval = 10
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return (nil, nil)
+        }
+
+        let artist = extractFirstMatch(in: html, pattern: "<meta[^>]+property=[\"']og:audio:artist[\"'][^>]+content=[\"']([^\"']+)[\"']")?
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let rawImage = extractFirstMatch(in: html, pattern: "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']")
+            ?? extractFirstMatch(in: html, pattern: "<meta[^>]+name=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']")
+        var artworkURL: URL?
+        if let rawImage {
+            let trimmedImg = rawImage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerImg = trimmedImg.lowercased()
+            if !lowerImg.contains("empty.png") && !lowerImg.contains("favicon") && !lowerImg.contains("logo") && !lowerImg.contains("placeholder") {
+                artworkURL = URL(string: trimmedImg)?.scheme != nil
+                    ? URL(string: trimmedImg)
+                    : URL(string: trimmedImg, relativeTo: url)?.absoluteURL
+            }
+        }
+        return (artist, artworkURL)
     }
 
     private static func candidateTitleScore(_ title: String, rawTokens: Set<String>, titleTokens: Set<String>) -> Double {
