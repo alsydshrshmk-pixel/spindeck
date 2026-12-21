@@ -81,25 +81,10 @@ final class NowPlayingManager {
             return .success
         }
 
-        commandCenter.skipForwardCommand.isEnabled = true
-        commandCenter.skipForwardCommand.preferredIntervals = [10]
-        commandCenter.skipForwardCommand.addTarget { [weak self] event in
-            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor [weak self] in
-                self?.onSkipForward?(interval)
-            }
-            return .success
-        }
-
-        commandCenter.skipBackwardCommand.isEnabled = true
-        commandCenter.skipBackwardCommand.preferredIntervals = [10]
-        commandCenter.skipBackwardCommand.addTarget { [weak self] event in
-            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor [weak self] in
-                self?.onSkipBackward?(interval)
-            }
-            return .success
-        }
+        // Disable podcast-style 10s skip buttons so iOS Lock Screen & Control Center
+        // display standard Previous / Next track buttons (⏮ ⏸ ⏭).
+        commandCenter.skipForwardCommand.isEnabled = false
+        commandCenter.skipBackwardCommand.isEnabled = false
     }
 
     func update(
