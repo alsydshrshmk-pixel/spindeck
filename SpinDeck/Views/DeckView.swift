@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct DeckView: View {
     @ObservedObject var deck: DeckController
@@ -14,15 +15,36 @@ struct DeckView: View {
     @State private var showDrawer = false
     @State private var selectedTab: DrawerTab = .fx
 
+    private var reverbFilterSummary: String {
+        let low = Int(deck.reverbLowCutHz.rounded())
+        let highK = deck.reverbHighCutHz / 1000.0
+        return String(format: "HP %d • LP %.1fk", low, highK)
+    }
+
     var body: some View {
         VStack(spacing: 10) {
-            // Track Header: Title, BPM, Direct Files Button & Library Button
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(deck.id.accentColor)
-                    .frame(width: 10, height: 10)
+            // Track Header: Mini spinning disc, Title, BPM badge, Direct Files & Library buttons
+            HStack(spacing: 9) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [deck.id.accentColor, deck.id.secondaryColor],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 28, height: 28)
+                        .shadow(color: deck.isPlaying ? deck.id.accentColor.opacity(0.6) : .clear, radius: 5)
+                    Circle()
+                        .fill(Color.black.opacity(0.75))
+                        .frame(width: 10, height: 10)
+                    Text(deck.id.rawValue)
+                        .font(.system(size: 8, weight: .black, design: .monospaced))
+                        .foregroundColor(.white)
+                }
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         if deck.isLoading {
                             ProgressView()
@@ -30,17 +52,21 @@ struct DeckView: View {
                                 .tint(deck.id.accentColor)
                         }
                         Text(deck.isLoading ? "Loading audio..." : (deck.track?.title ?? "No Track Loaded"))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
                     }
                     HStack(spacing: 6) {
                         Text(formatTime(deck.currentTime) + " / " + formatTime(deck.duration))
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(.gray)
+                            .foregroundColor(.white.opacity(0.55))
                         Text(String(format: "%.1f BPM", deck.effectiveBPM))
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(deck.id.accentColor.opacity(0.18))
                             .foregroundColor(deck.id.accentColor)
+                            .cornerRadius(4)
                     }
                 }
 
@@ -48,27 +74,35 @@ struct DeckView: View {
 
                 // Direct native UIDocumentPicker button (all file types selectable)
                 Button {
+                    lightHaptic()
                     onImportAudio()
                 } label: {
                     Label("Files", systemImage: "folder.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(deck.id.accentColor.opacity(0.22))
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(deck.id.accentColor.opacity(0.20))
                         .foregroundColor(deck.id.accentColor)
+                        .overlay(
+                            Capsule().stroke(deck.id.accentColor.opacity(0.45), lineWidth: 1)
+                        )
                         .clipShape(Capsule())
                 }
                 .disabled(deck.isLoading)
 
                 // Library Sheet (Saved Tracks, Music App, Demo Grooves)
                 Button {
+                    lightHaptic()
                     onOpenLibrary()
                 } label: {
                     Image(systemName: "music.note.list")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(6)
-                        .background(Color.white.opacity(0.12))
+                        .font(.system(size: 12, weight: .bold))
+                        .padding(6.5)
+                        .background(Color.white.opacity(0.10))
                         .foregroundColor(.white)
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        )
                         .clipShape(Circle())
                 }
                 .disabled(deck.isLoading)
@@ -80,96 +114,124 @@ struct DeckView: View {
                     .foregroundColor(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 5)
                     .background(Color.red.opacity(0.14))
-                    .cornerRadius(6)
+                    .cornerRadius(7)
             }
 
-            // Interactive Waveform
+            // Interactive Dual-Sided Waveform
             WaveformView(deck: deck)
 
-            // Jog Wheel + Tempo Slider
+            // Jog Wheel + Tempo Pitch Fader
             HStack(spacing: 12) {
                 JogWheelView(deck: deck)
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 152)
 
-                VStack(spacing: 6) {
+                VStack(spacing: 7) {
                     Text("TEMPO")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(.gray)
+                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundColor(.white.opacity(0.5))
 
                     Text(String(format: "%+.1f%%", (deck.playbackRate - 1.0) * 100.0))
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
+                        .font(.system(size: 13, weight: .black, design: .monospaced))
+                        .foregroundColor(abs(deck.playbackRate - 1.0) > 0.005 ? deck.id.accentColor : .white)
 
                     Slider(value: $deck.playbackRate, in: 0.80...1.20)
                         .tint(deck.id.accentColor)
 
                     HStack(spacing: 6) {
                         Button("RESET") {
+                            lightHaptic()
                             deck.playbackRate = 1.0
                         }
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.1))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.09))
                         .foregroundColor(.white)
-                        .cornerRadius(4)
+                        .cornerRadius(5)
 
                         Button(deck.isKeyLockEnabled ? "KEY ON" : "KEY OFF") {
+                            lightHaptic()
                             deck.isKeyLockEnabled.toggle()
                         }
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .background(deck.isKeyLockEnabled ? deck.id.accentColor.opacity(0.3) : Color.white.opacity(0.1))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(deck.isKeyLockEnabled ? deck.id.accentColor.opacity(0.28) : Color.white.opacity(0.09))
                         .foregroundColor(deck.isKeyLockEnabled ? deck.id.accentColor : .gray)
-                        .cornerRadius(4)
+                        .cornerRadius(5)
                     }
                 }
-                .frame(width: 115)
+                .frame(width: 122)
+                .padding(.vertical, 10)
+                .padding(.horizontal, 8)
+                .background(Color.black.opacity(0.32))
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(0.07), lineWidth: 1)
+                )
             }
 
             // Transport Controls: CUE, PLAY/PAUSE, SYNC, FX/EQ Drawer
             HStack(spacing: 8) {
                 Button {
+                    lightHaptic()
                     deck.cueReturn()
                 } label: {
                     Text("CUE")
-                        .font(.system(size: 12, weight: .heavy))
+                        .font(.system(size: 12, weight: .black, design: .monospaced))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.orange.opacity(0.22))
+                        .padding(.vertical, 10)
+                        .background(Color.orange.opacity(0.20))
                         .foregroundColor(.orange)
-                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9)
+                                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                        )
+                        .cornerRadius(9)
                 }
 
                 Button {
+                    mediumHaptic()
                     deck.togglePlay()
                 } label: {
                     Image(systemName: deck.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 16, weight: .black))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(deck.isPlaying ? deck.id.accentColor : Color.green.opacity(0.85))
+                        .padding(.vertical, 10)
+                        .background(
+                            deck.isPlaying
+                                ? LinearGradient(colors: [deck.id.accentColor, deck.id.secondaryColor], startPoint: .leading, endPoint: .trailing)
+                                : LinearGradient(colors: [Color(red: 0.16, green: 0.85, blue: 0.45), Color(red: 0.08, green: 0.68, blue: 0.35)], startPoint: .leading, endPoint: .trailing)
+                        )
                         .foregroundColor(.black)
-                        .cornerRadius(8)
+                        .cornerRadius(9)
+                        .shadow(color: deck.isPlaying ? deck.id.accentColor.opacity(0.45) : Color.green.opacity(0.25), radius: 6)
                 }
                 .disabled(!deck.hasPlayableAudio || deck.isLoading)
 
                 Button {
+                    lightHaptic()
                     onSync()
                 } label: {
                     Text("SYNC")
-                        .font(.system(size: 12, weight: .heavy))
+                        .font(.system(size: 12, weight: .black, design: .monospaced))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(deck.id.accentColor.opacity(0.2))
+                        .padding(.vertical, 10)
+                        .background(deck.id.accentColor.opacity(0.18))
                         .foregroundColor(deck.id.accentColor)
-                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9)
+                                .stroke(deck.id.accentColor.opacity(0.42), lineWidth: 1)
+                        )
+                        .cornerRadius(9)
                 }
 
                 Button {
+                    lightHaptic()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showDrawer.toggle()
                     }
@@ -177,17 +239,21 @@ struct DeckView: View {
                     HStack(spacing: 4) {
                         if deck.hasActiveFX {
                             Circle()
-                                .fill(Color.purple)
+                                .fill(Color.pink)
                                 .frame(width: 6, height: 6)
                         }
                         Text("FX/EQ")
-                            .font(.system(size: 11, weight: .heavy))
+                            .font(.system(size: 11, weight: .black, design: .monospaced))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(showDrawer || deck.hasActiveFX ? Color.purple.opacity(0.45) : Color.white.opacity(0.1))
+                    .padding(.vertical, 10)
+                    .background(showDrawer || deck.hasActiveFX ? Color.purple.opacity(0.40) : Color.white.opacity(0.08))
                     .foregroundColor(.white)
-                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(showDrawer || deck.hasActiveFX ? Color.purple.opacity(0.7) : Color.white.opacity(0.12), lineWidth: 1)
+                    )
+                    .cornerRadius(9)
                 }
             }
 
@@ -196,15 +262,20 @@ struct DeckView: View {
                 ForEach(0..<4, id: \.self) { idx in
                     let isSet = deck.hotCues[idx] != nil
                     Button {
+                        lightHaptic()
                         deck.triggerHotCue(index: idx)
                     } label: {
                         Text("C\(idx + 1)")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(isSet ? Color.yellow.opacity(0.28) : Color.white.opacity(0.08))
+                            .padding(.vertical, 6.5)
+                            .background(isSet ? Color.yellow.opacity(0.24) : Color.white.opacity(0.06))
                             .foregroundColor(isSet ? .yellow : .gray)
-                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(isSet ? Color.yellow.opacity(0.45) : Color.clear, lineWidth: 1)
+                            )
+                            .cornerRadius(7)
                     }
                     .contextMenu {
                         Button("Clear Cue \(idx + 1)", role: .destructive) {
@@ -213,92 +284,109 @@ struct DeckView: View {
                     }
                 }
 
-                Divider().frame(height: 22)
+                Divider().frame(height: 22).background(Color.white.opacity(0.12))
 
                 ForEach([2.0, 4.0], id: \.self) { beats in
                     let active = deck.isLoopActive && deck.loopBeats == beats
                     Button {
+                        lightHaptic()
                         deck.toggleLoop(beats: beats)
                     } label: {
                         Text("\(Int(beats))B")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(active ? Color.green.opacity(0.35) : Color.white.opacity(0.08))
-                            .foregroundColor(active ? .green : .white)
-                            .cornerRadius(6)
+                            .padding(.vertical, 6.5)
+                            .background(active ? Color.green.opacity(0.32) : Color.white.opacity(0.06))
+                            .foregroundColor(active ? .green : .white.opacity(0.85))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(active ? Color.green.opacity(0.65) : Color.clear, lineWidth: 1)
+                            )
+                            .cornerRadius(7)
                     }
                 }
             }
 
-            // Instant djay-style FX Pads Row (Always 1-tap accessible)
+            // Instant djay-style Post-Fader FX Pads Row
             HStack(spacing: 6) {
                 Button {
+                    lightHaptic()
                     deck.toggleReverbPad()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 10))
                         Text("REVERB")
-                            .font(.system(size: 10, weight: .heavy))
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(deck.isReverbActive ? Color.purple.opacity(0.75) : Color.white.opacity(0.08))
-                    .foregroundColor(deck.isReverbActive ? .white : .purple)
-                    .cornerRadius(7)
+                    .padding(.vertical, 7.5)
+                    .background(deck.isReverbActive ? Color.purple.opacity(0.75) : Color.white.opacity(0.07))
+                    .foregroundColor(deck.isReverbActive ? .white : Color(red: 0.78, green: 0.56, blue: 1.0))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(deck.isReverbActive ? Color.purple : Color.clear, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(deck.isReverbActive ? Color.pink.opacity(0.8) : Color.purple.opacity(0.28), lineWidth: 1)
                     )
+                    .cornerRadius(8)
                 }
 
                 Button {
+                    lightHaptic()
                     deck.toggleEchoPad()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "dot.radiowaves.left.and.right")
                             .font(.system(size: 10))
                         Text("ECHO")
-                            .font(.system(size: 10, weight: .heavy))
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(deck.isEchoActive ? Color.orange.opacity(0.75) : Color.white.opacity(0.08))
+                    .padding(.vertical, 7.5)
+                    .background(deck.isEchoActive ? Color.orange.opacity(0.82) : Color.white.opacity(0.07))
                     .foregroundColor(deck.isEchoActive ? .black : .orange)
-                    .cornerRadius(7)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(deck.isEchoActive ? Color.yellow.opacity(0.8) : Color.orange.opacity(0.28), lineWidth: 1)
+                    )
+                    .cornerRadius(8)
                 }
 
                 Button {
+                    mediumHaptic()
                     deck.toggleWashFX()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "wind")
                             .font(.system(size: 10))
                         Text("WASH")
-                            .font(.system(size: 10, weight: .heavy))
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(deck.isWashActive ? Color.pink.opacity(0.8) : Color.white.opacity(0.08))
+                    .padding(.vertical, 7.5)
+                    .background(deck.isWashActive ? Color.pink.opacity(0.85) : Color.white.opacity(0.07))
                     .foregroundColor(deck.isWashActive ? .white : .pink)
-                    .cornerRadius(7)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(deck.isWashActive ? Color.white.opacity(0.55) : Color.pink.opacity(0.28), lineWidth: 1)
+                    )
+                    .cornerRadius(8)
                 }
 
                 Button {
+                    lightHaptic()
                     deck.resetAllFX()
                 } label: {
                     Text("CLR")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color.white.opacity(0.08))
+                        .padding(.vertical, 7.5)
+                        .background(Color.white.opacity(0.06))
                         .foregroundColor(.gray)
-                        .cornerRadius(7)
+                        .cornerRadius(8)
                 }
             }
 
-            // Always-visible Reverb Intensity Bar (Light -> Heavy)
+            // Always-visible Post-Fader Reverb Intensity Bar (0% -> 70% cap so mix stays clean!)
             VStack(spacing: 5) {
                 FXIntensityBar(
                     title: "REVERB",
@@ -306,8 +394,10 @@ struct DeckView: View {
                     accentStart: Color.purple,
                     accentEnd: Color.pink,
                     value: $deck.reverbWetDry,
+                    maxValue: DeckController.maxReverbWet,
                     isActive: deck.isReverbActive,
                     badgeText: nil,
+                    subtitleText: reverbFilterSummary,
                     onSetValue: { level in
                         deck.setReverbLevel(level)
                     },
@@ -317,7 +407,7 @@ struct DeckView: View {
                                 Button {
                                     deck.reverbPreset = preset
                                     if !deck.isReverbActive {
-                                        deck.setReverbLevel(max(deck.reverbWetDry, 0.45))
+                                        deck.setReverbLevel(max(deck.reverbWetDry, 0.38))
                                     }
                                 } label: {
                                     Label(
@@ -335,33 +425,34 @@ struct DeckView: View {
                             .font(.system(size: 9, weight: .bold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.28))
+                            .background(Color.purple.opacity(0.32))
                             .foregroundColor(.white)
                             .cornerRadius(4)
                         }
                     )
                 )
 
-                // Quick 1-tap Reverb level presets
+                // Quick 1-tap Reverb levels within the clean 0%–70% musical range
                 HStack(spacing: 5) {
                     ForEach([
                         ("OFF", Float(0.0)),
-                        ("LIGHT", Float(0.25)),
-                        ("MED", Float(0.55)),
-                        ("HEAVY", Float(0.85)),
-                        ("MAX", Float(1.0))
+                        ("18%", Float(0.18)),
+                        ("38%", Float(0.38)),
+                        ("56%", Float(0.56)),
+                        ("70%", Float(0.70))
                     ], id: \.0) { label, level in
                         let current = deck.isReverbActive ? deck.reverbWetDry : 0.0
-                        let isSelected = (level == 0 && current < 0.02)
-                            || (level > 0 && abs(current - level) < 0.12)
+                        let isSelected = (level == 0 && current < 0.015)
+                            || (level > 0 && abs(current - level) < 0.08)
                         Button {
+                            lightHaptic()
                             deck.setReverbLevel(level)
                         } label: {
                             Text(label)
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
-                                .background(isSelected ? Color.purple.opacity(0.65) : Color.white.opacity(0.06))
+                                .background(isSelected ? Color.purple.opacity(0.68) : Color.white.opacity(0.055))
                                 .foregroundColor(isSelected ? .white : .gray)
                                 .cornerRadius(5)
                         }
@@ -369,7 +460,7 @@ struct DeckView: View {
                 }
             }
 
-            // Show Echo Intensity Bar directly on the deck whenever Echo is active
+            // Show Post-Fader Echo Intensity Bar whenever Echo is active
             if deck.isEchoActive {
                 FXIntensityBar(
                     title: "ECHO",
@@ -377,8 +468,10 @@ struct DeckView: View {
                     accentStart: Color.orange,
                     accentEnd: Color.yellow,
                     value: $deck.echoWetDry,
+                    maxValue: DeckController.maxEchoWet,
                     isActive: deck.isEchoActive,
                     badgeText: deck.echoDivision.rawValue,
+                    subtitleText: "POST-FADER",
                     onSetValue: { level in
                         deck.setEchoLevel(level)
                     }
@@ -402,77 +495,107 @@ struct DeckView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.black.opacity(0.5))
-                .cornerRadius(10)
+                .background(Color.black.opacity(0.55))
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
             }
         }
         .padding(12)
-        .background(Color(white: 0.11))
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(deck.id.accentColor.opacity(0.3), lineWidth: 1)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.085, green: 0.095, blue: 0.135),
+                    Color(red: 0.045, green: 0.052, blue: 0.080)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         )
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(
+                    deck.isPlaying ? deck.id.accentColor.opacity(0.60) : deck.id.accentColor.opacity(0.22),
+                    lineWidth: deck.isPlaying ? 1.4 : 1.0
+                )
+        )
+        .shadow(color: deck.isPlaying ? deck.id.accentColor.opacity(0.14) : .clear, radius: 10)
     }
 
-    // MARK: - FX Rack (Reverb + Echo + Filter)
+    // MARK: - FX Rack (Post-Fader Reverb Wet EQ + Echo + Filter)
 
     private var fxRackView: some View {
         VStack(spacing: 10) {
-            // REVERB Section
+            // REVERB Wet-Path Tuning
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("REVERB", systemImage: "sparkles")
+                    Label("REVERB SPACE", systemImage: "sparkles")
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
                         .foregroundColor(.purple)
 
                     Spacer()
 
-                    Text("\(Int((deck.isReverbActive ? deck.reverbWetDry : 0) * 100))%")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-
-                    Button(deck.isReverbActive ? "ON" : "OFF") {
-                        deck.toggleReverbPad()
-                    }
-                    .font(.system(size: 9, weight: .black))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(deck.isReverbActive ? Color.purple : Color.white.opacity(0.12))
-                    .foregroundColor(.white)
-                    .cornerRadius(4)
+                    Text("WET ONLY • DRY CLEAN")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.45))
                 }
 
-                // 6 Reverb Preset Chips (Room, Plate, Chamber, Hall, Cathedral, Arena)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 5)], spacing: 5) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 5)], spacing: 5) {
                     ForEach(ReverbPresetOption.allCases) { preset in
                         let selected = deck.reverbPreset == preset
                         Button {
                             deck.reverbPreset = preset
                             if !deck.isReverbActive {
-                                deck.reverbWetDry = max(deck.reverbWetDry, 0.42)
-                                deck.isReverbActive = true
+                                deck.setReverbLevel(max(deck.reverbWetDry, 0.38))
                             }
                         } label: {
                             Text(preset.rawValue)
                                 .font(.system(size: 10, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 5)
-                                .background(selected ? Color.purple.opacity(0.65) : Color.white.opacity(0.08))
+                                .background(selected ? Color.purple.opacity(0.68) : Color.white.opacity(0.08))
                                 .foregroundColor(selected ? .white : .gray)
                                 .cornerRadius(6)
                         }
                     }
                 }
 
-                Slider(value: $deck.reverbWetDry, in: 0...1)
-                    .tint(.purple)
+                // Wet-Path-Only HPF (~250 Hz default)
+                HStack(spacing: 8) {
+                    Text("LOW-CUT")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .frame(width: 50, alignment: .leading)
+                    Slider(value: $deck.reverbLowCutHz, in: 120...600)
+                        .tint(.purple)
+                    Text("\(Int(deck.reverbLowCutHz.rounded()))Hz")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 40, alignment: .trailing)
+                }
+
+                // Wet-Path-Only LPF (~7–9 kHz sweet spot)
+                HStack(spacing: 8) {
+                    Text("HI-CUT")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .frame(width: 50, alignment: .leading)
+                    Slider(value: $deck.reverbHighCutHz, in: 4000...12000)
+                        .tint(.pink)
+                    Text(String(format: "%.1fkHz", deck.reverbHighCutHz / 1000.0))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 40, alignment: .trailing)
+                }
             }
             .padding(8)
             .background(Color.white.opacity(0.04))
             .cornerRadius(8)
 
-            // ECHO Section (BPM-Synced)
+            // ECHO Section (Post-Fader, BPM-Synced)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label("ECHO (SYNC)", systemImage: "dot.radiowaves.left.and.right")
@@ -514,11 +637,11 @@ struct DeckView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text("MIX")
+                    Text("SEND")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(.gray)
-                        .frame(width: 28, alignment: .leading)
-                    Slider(value: $deck.echoWetDry, in: 0...1)
+                        .frame(width: 34, alignment: .leading)
+                    Slider(value: $deck.echoWetDry, in: 0...DeckController.maxEchoWet)
                         .tint(.orange)
                 }
 
@@ -526,8 +649,8 @@ struct DeckView: View {
                     Text("FDBK")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(.gray)
-                        .frame(width: 28, alignment: .leading)
-                    Slider(value: $deck.echoFeedback, in: 0...0.9)
+                        .frame(width: 34, alignment: .leading)
+                    Slider(value: $deck.echoFeedback, in: 0...0.85)
                         .tint(.yellow)
                 }
             }
@@ -535,7 +658,7 @@ struct DeckView: View {
             .background(Color.white.opacity(0.04))
             .cornerRadius(8)
 
-            // FILTER Section
+            // Channel FILTER Section (Pre-fader, affects dry+send)
             HStack(spacing: 8) {
                 Text("LPF")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -592,6 +715,7 @@ struct DeckView: View {
                 .frame(width: 36, alignment: .leading)
 
             Button("K") {
+                lightHaptic()
                 isKill.wrappedValue.toggle()
             }
             .font(.system(size: 9, weight: .black))
@@ -620,6 +744,14 @@ struct DeckView: View {
             .foregroundColor(.white)
             .cornerRadius(4)
         }
+    }
+
+    private func lightHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func mediumHaptic() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {

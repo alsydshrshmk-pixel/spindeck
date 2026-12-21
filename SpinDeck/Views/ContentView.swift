@@ -8,26 +8,75 @@ struct ContentView: View {
     @State private var libraryTargetDeck: DeckID?
     @State private var importError: String?
 
+    private var isSynced: Bool {
+        abs(engine.deckA.effectiveBPM - engine.deckB.effectiveBPM) < 0.35
+    }
+
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            // Deep obsidian studio background with subtle Deck A / Deck B ambient lighting
+            ZStack {
+                Color(red: 0.025, green: 0.032, blue: 0.055)
+                RadialGradient(
+                    colors: [DeckID.a.accentColor.opacity(0.11), .clear],
+                    center: .topLeading,
+                    startRadius: 30,
+                    endRadius: 380
+                )
+                RadialGradient(
+                    colors: [DeckID.b.accentColor.opacity(0.10), .clear],
+                    center: .bottomTrailing,
+                    startRadius: 30,
+                    endRadius: 380
+                )
+            }
+            .ignoresSafeArea()
 
             VStack(spacing: 10) {
-                // Top App Bar
-                HStack {
-                    HStack(spacing: 6) {
-                        Image(systemName: "opticaldisc.fill")
-                            .foregroundColor(.cyan)
+                // Sleek Top App Bar with SpinDeck Logo
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image("SpinDeckLogo")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 30, height: 30)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(
+                                        LinearGradient(
+                                            colors: [DeckID.a.accentColor.opacity(0.8), DeckID.b.accentColor.opacity(0.8)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 1
+                                    )
+                            )
+                            .shadow(color: DeckID.a.accentColor.opacity(0.35), radius: 5)
+
                         Text("SPINDECK")
-                            .font(.system(size: 16, weight: .black, design: .rounded))
-                            .tracking(1.5)
-                            .foregroundColor(.white)
-                        Text("DJ")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 17, weight: .black, design: .rounded))
+                            .tracking(1.6)
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [.white, Color(white: 0.82)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+
+                        Text("PRO")
+                            .font(.system(size: 8.5, weight: .black, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.cyan.opacity(0.25))
-                            .foregroundColor(.cyan)
+                            .background(
+                                LinearGradient(
+                                    colors: [DeckID.a.accentColor.opacity(0.35), DeckID.b.accentColor.opacity(0.35)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .foregroundColor(.white)
                             .cornerRadius(4)
                     }
 
@@ -38,6 +87,19 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundColor(.red)
                             .lineLimit(1)
+                    } else if isSynced {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text("SYNC")
+                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                .foregroundColor(.green)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14))
+                        .clipShape(Capsule())
                     }
 
                     Button {
@@ -45,17 +107,20 @@ struct ContentView: View {
                     } label: {
                         Label("Library", systemImage: "folder.badge.plus")
                             .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.12))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(Color.white.opacity(0.10))
                             .foregroundColor(.white)
+                            .overlay(
+                                Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1)
+                            )
                             .clipShape(Capsule())
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
 
-                ScrollView {
+                ScrollView(showsIndicators: false) {
                     if sizeClass == .regular {
                         // iPad / Landscape Wide Layout: Side-by-side Decks
                         VStack(spacing: 12) {
@@ -76,8 +141,9 @@ struct ContentView: View {
                             MixerStripView(deckA: engine.deckA, deckB: engine.deckB)
                         }
                         .padding(.horizontal, 12)
+                        .padding(.bottom, 18)
                     } else {
-                        // iPhone Portrait Layout: Stacked Decks + Mixer
+                        // iPhone Portrait Layout: Stacked Decks + Console Mixer
                         VStack(spacing: 10) {
                             DeckView(
                                 deck: engine.deckA,
@@ -96,7 +162,7 @@ struct ContentView: View {
                             )
                         }
                         .padding(.horizontal, 10)
-                        .padding(.bottom, 16)
+                        .padding(.bottom, 18)
                     }
                 }
             }
@@ -115,7 +181,6 @@ struct ContentView: View {
             )
         }
         .onOpenURL { incomingURL in
-            // Support "Open in / Share to SpinDeck" from Files, WhatsApp, Telegram, Safari
             let target: DeckID = engine.deckA.isPlaying && !engine.deckB.isPlaying ? .b : .a
             loadURL(incomingURL, into: target, persist: true)
         }

@@ -12,7 +12,7 @@ final class DJEngine: ObservableObject {
         didSet { updateMixVolumes() }
     }
 
-    @Published var masterVolume: Float = 0.9 {
+    @Published var masterVolume: Float = 0.85 {
         didSet { mainMixer.outputVolume = masterVolume }
     }
 
@@ -56,8 +56,9 @@ final class DJEngine: ObservableObject {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)
         engine.connect(mainMixer, to: engine.outputNode, format: format)
 
-        deckA.attach(to: engine, mainMixer: mainMixer)
-        deckB.attach(to: engine, mainMixer: mainMixer)
+        // Explicit buses avoid any bus collisions between dry, echo, and reverb returns across both decks
+        deckA.attach(to: engine, mainMixer: mainMixer, dryBus: 0, echoBus: 1, reverbBus: 2)
+        deckB.attach(to: engine, mainMixer: mainMixer, dryBus: 3, echoBus: 4, reverbBus: 5)
 
         mainMixer.outputVolume = masterVolume
         updateMixVolumes()
@@ -136,14 +137,15 @@ final class DJEngine: ObservableObject {
         #endif
     }
 
-    private func updateMixVolumes() {
-        // Equal-power crossfade curve
-        let x = (crossfader + 1.0) * 0.5 // 0.0 (A) ... 1.0 (B)
-        let gainA = cos(x * .pi * 0.5)
-        let gainB = sin(x * .pi * 0.5)
+    func crossfadeGain(for deck: DeckID) -> Float {
+        let x = (crossfader + 1.0) * 0.5
+        return deck == .a ? cos(x * .pi * 0.5) : sin(x * .pi * 0.5)
+    }
 
-        deckA.outputMixer.outputVolume = deckA.channelVolume * gainA
-        deckB.outputMixer.outputVolume = deckB.channelVolume * gainB
+    private func updateMixVolumes() {
+        // Equal-power crossfade curve applied to channelFaderMixer (PRE-send so FX tails are truly post-fader!)
+        deckA.channelFaderMixer.outputVolume = deckA.channelVolume * crossfadeGain(for: .a)
+        deckB.channelFaderMixer.outputVolume = deckB.channelVolume * crossfadeGain(for: .b)
     }
 
     func syncDeck(_ source: DeckID, to target: DeckID) {

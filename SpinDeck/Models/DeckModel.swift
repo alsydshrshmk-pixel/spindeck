@@ -10,41 +10,116 @@ enum DeckID: String, CaseIterable, Identifiable {
 
     var accentColor: Color {
         switch self {
-        case .a: return Color(red: 0.0, green: 0.82, blue: 1.0) // Cyan
-        case .b: return Color(red: 1.0, green: 0.32, blue: 0.45) // Coral/Magenta
+        case .a: return Color(red: 0.0, green: 0.84, blue: 1.0) // Electric Cyan
+        case .b: return Color(red: 1.0, green: 0.30, blue: 0.45) // Coral Magenta
+        }
+    }
+
+    var secondaryColor: Color {
+        switch self {
+        case .a: return Color(red: 0.12, green: 0.45, blue: 1.0)
+        case .b: return Color(red: 0.85, green: 0.18, blue: 0.72)
         }
     }
 }
 
 enum ReverbPresetOption: String, CaseIterable, Identifiable {
-    case room = "Room"
-    case plate = "Plate"
-    case chamber = "Chamber"
     case hall = "Hall"
     case cathedral = "Cathedral"
+    case plate = "Plate"
+    case chamber = "Chamber"
     case arena = "Arena"
+    case room = "Room"
 
     var id: String { rawValue }
 
     var avPreset: AVAudioUnitReverbPreset {
         switch self {
-        case .room: return .mediumRoom
-        case .plate: return .plate
-        case .chamber: return .largeChamber
         case .hall: return .largeHall2
         case .cathedral: return .cathedral
+        case .plate: return .plate
+        case .chamber: return .largeChamber
         case .arena: return .largeRoom2
+        case .room: return .mediumRoom
         }
     }
 
     var iconName: String {
         switch self {
-        case .room: return "square.split.bottomrightquarter"
-        case .plate: return "rectangle.fill"
-        case .chamber: return "cube.transparent"
         case .hall: return "music.note.house.fill"
         case .cathedral: return "sparkles"
+        case .plate: return "rectangle.fill"
+        case .chamber: return "cube.transparent"
         case .arena: return "waveform.path.ecg"
+        case .room: return "square.split.bottomrightquarter"
+        }
+    }
+
+    /// Long, smooth low/mid tail duration (seconds) modeled after djay Hall/Cathedral spaces.
+    var decayTimeAt0Hz: Float {
+        switch self {
+        case .hall: return 3.2
+        case .cathedral: return 4.8
+        case .plate: return 2.4
+        case .chamber: return 2.1
+        case .arena: return 3.8
+        case .room: return 1.0
+        }
+    }
+
+    /// Shorter high-frequency tail prevents metallic fizz and keeps vocals clean.
+    var decayTimeAtNyquist: Float {
+        switch self {
+        case .hall: return 1.55
+        case .cathedral: return 2.10
+        case .plate: return 1.60
+        case .chamber: return 1.20
+        case .arena: return 1.70
+        case .room: return 0.65
+        }
+    }
+
+    /// Subtle pre-delay lets kick drums and dry transients punch cleanly in front of the reverb tail.
+    var preDelaySeconds: Float {
+        switch self {
+        case .hall: return 0.028
+        case .cathedral: return 0.036
+        case .plate: return 0.015
+        case .chamber: return 0.020
+        case .arena: return 0.042
+        case .room: return 0.010
+        }
+    }
+
+    /// Wet-path-only high-pass cut (Hz) to eliminate low-end mud.
+    var defaultLowCutHz: Float {
+        switch self {
+        case .cathedral, .chamber: return 260
+        default: return 250
+        }
+    }
+
+    /// Wet-path-only low-pass cut (Hz) in the 7–9 kHz sweet spot for silky warm tails.
+    var defaultHighCutHz: Float {
+        switch self {
+        case .hall: return 7800
+        case .cathedral: return 7200
+        case .plate: return 8800
+        case .chamber: return 7600
+        case .arena: return 7400
+        case .room: return 8500
+        }
+    }
+
+    /// Trim gain (dB) on the 100%-wet reverb tank so parallel return balances naturally.
+    var tankGainDB: Float {
+        switch self {
+        case .hall: return -1.5
+        case .cathedral: return -2.0
+        case .plate: return -1.0
+        case .chamber: return -1.0
+        case .arena: return -1.5
+        case .room: return -0.5
         }
     }
 }

@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import Combine
 import CoreMedia
@@ -16,6 +17,10 @@ struct DecodedTrackResult: Sendable {
 final class DeckController: ObservableObject, Identifiable {
     let id: DeckID
 
+    /// Default max wet send keeps the mix punchy and avoids drowning the dry signal (65–75% sweet spot).
+    static let maxReverbWet: Float = 0.70
+    static let maxEchoWet: Float = 0.75
+
     // Playback & Track State
     @Published var track: TrackInfo?
     @Published var isPlaying: Bool = false
@@ -25,6 +30,7 @@ final class DeckController: ObservableObject, Identifiable {
     @Published var duration: TimeInterval = 0
     @Published var rotationAngle: Double = 0
     @Published var isScratching: Bool = false
+    @Published var levelMeter: Float = 0.0
 
     // Tempo & Sync
     @Published var playbackRate: Float = 1.0 { // 0.80 ... 1.20
@@ -60,17 +66,22 @@ final class DeckController: ObservableObject, Identifiable {
         didSet { updateEQBands() }
     }
 
-    // Filter (-1.0 LPF ... 0.0 Off ... +1.0 HPF)
+    // Filter (-1.0 LPF ... 0.0 Off ... +1.0 HPF) on the main dry+send signal
     @Published var filterValue: Float = 0.0 {
         didSet { updateFilter() }
     }
 
-    // Echo / Delay FX (BPM-synced)
+    // Echo / Delay FX (Post-fader parallel send, BPM-synced, 0.0 ... 0.75)
     @Published var isEchoActive: Bool = false {
         didSet { updateEchoMix() }
     }
     @Published var echoWetDry: Float = 0.0 {
         didSet {
+            let clamped = min(Self.maxEchoWet, max(0.0, echoWetDry))
+            if clamped != echoWetDry {
+                echoWetDry = clamped
+                return
+            }
             if echoWetDry > 0.01 && !isEchoActive {
                 isEchoActive = true
             } else if echoWetDry <= 0.005 && isEchoActive {
@@ -79,22 +90,27 @@ final class DeckController: ObservableObject, Identifiable {
             updateEchoMix()
         }
     }
-    @Published var echoFeedback: Float = 0.42 {
-        didSet { delayUnit.feedback = min(88.0, max(0.0, echoFeedback * 90.0)) }
+    @Published var echoFeedback: Float = 0.44 {
+        didSet { delayUnit.feedback = min(85.0, max(0.0, echoFeedback * 88.0)) }
     }
     @Published var echoDivision: EchoBeatDivision = .dotted {
         didSet { updateEchoDelayTime() }
     }
 
-    // Reverb FX (djay-style presets)
+    // Reverb FX (Post-fader parallel send with isolated wet-path HPF/LPF, 0.0 ... 0.70)
     @Published var isReverbActive: Bool = false {
         didSet { updateReverbMix() }
     }
     @Published var reverbWetDry: Float = 0.0 {
         didSet {
-            if reverbWetDry > 0.01 && !isReverbActive {
+            let clamped = min(Self.maxReverbWet, max(0.0, reverbWetDry))
+            if clamped != reverbWetDry {
+                reverbWetDry = clamped
+                return
+            }
+            if reverbWetDry > 0.008 && !isReverbActive {
                 isReverbActive = true
-            } else if reverbWetDry <= 0.005 && isReverbActive {
+            } else if reverbWetDry <= 0.004 && isReverbActive {
                 isReverbActive = false
             }
             updateReverbMix()
@@ -102,9 +118,20 @@ final class DeckController: ObservableObject, Identifiable {
     }
     @Published var reverbPreset: ReverbPresetOption = .hall {
         didSet {
-            reverbUnit.loadFactoryPreset(reverbPreset.avPreset)
+            reverbLowCutHz = reverbPreset.defaultLowCutHz
+            reverbHighCutHz = reverbPreset.defaultHighCutHz
+            applyReverbPresetTuning()
+            updateReverbFilterBands()
             updateReverbMix()
         }
+    }
+    /// Wet-path-only high-pass / low-cut (~250 Hz default) — does NOT touch the dry track.
+    @Published var reverbLowCutHz: Float = 250 {
+        didSet { updateReverbFilterBands() }
+    }
+    /// Wet-path-only low-pass / high-cut (~7.8 kHz default, 7–9 kHz sweet spot) — does NOT touch the dry track.
+    @Published var reverbHighCutHz: Float = 7800 {
+        didSet { updateReverbFilterBands() }
     }
 
     // One-tap Transition Wash state
@@ -119,14 +146,21 @@ final class DeckController: ObservableObject, Identifiable {
     private var loopStartFrame: AVAudioFramePosition = 0
     private var loopEndFrame: AVAudioFramePosition = 0
 
-    // Audio Nodes:
-    // playerNode -> timePitchNode -> eqUnit -> delayUnit -> reverbUnit -> outputMixer -> mainMixer
+    // Audio Graph (True Post-Fader Parallel Send/Return):
+    // Dry Path:    playerNode -> timePitchNode -> eqUnit -> channelFaderMixer -> mainMixer
+    // Echo Send:   channelFaderMixer -> echoSendMixer   -> delayUnit (100% wet) -> mainMixer
+    // Reverb Send: channelFaderMixer -> reverbSendMixer -> reverbFilterEQ (HPF/LPF) -> reverbUnit (100% wet) -> mainMixer
     let playerNode = AVAudioPlayerNode()
     let timePitchNode = AVAudioUnitTimePitch()
-    let eqUnit = AVAudioUnitEQ(numberOfBands: 4) // 0: Low, 1: Mid, 2: High, 3: Filter
+    let eqUnit = AVAudioUnitEQ(numberOfBands: 4) // 0: Low, 1: Mid, 2: High, 3: Sweeping Filter
+    let channelFaderMixer = AVAudioMixerNode()
+
+    let echoSendMixer = AVAudioMixerNode()
     let delayUnit = AVAudioUnitDelay()
+
+    let reverbSendMixer = AVAudioMixerNode()
+    let reverbFilterEQ = AVAudioUnitEQ(numberOfBands: 2) // 0: Wet HPF (~250Hz), 1: Wet LPF (~7-9kHz)
     let reverbUnit = AVAudioUnitReverb()
-    let outputMixer = AVAudioMixerNode()
 
     var onVolumeNeedsUpdate: (() -> Void)?
     var onBeforePlay: (() -> Void)?
@@ -168,41 +202,87 @@ final class DeckController: ObservableObject, Identifiable {
         high.gain = 0
         high.bypass = false
 
-        // Band 3: Sweeping Filter (LPF/HPF)
+        // Band 3: Sweeping Filter (LPF/HPF) on deck channel
         let filter = eqUnit.bands[3]
         filter.filterType = .lowPass
         filter.frequency = 20000
         filter.bandwidth = 0.75
         filter.bypass = true
 
-        // Echo / Delay (BPM-synced)
+        // Echo / Delay (100% wet on parallel post-fader return bus)
         delayUnit.delayTime = 0.36
-        delayUnit.feedback = 38
-        delayUnit.lowPassCutoff = 12000
-        delayUnit.wetDryMix = 0
+        delayUnit.feedback = 39
+        delayUnit.lowPassCutoff = 5500
+        delayUnit.wetDryMix = 100
+        echoSendMixer.outputVolume = 0
 
-        // Reverb (djay-style lush spaces)
-        reverbUnit.loadFactoryPreset(reverbPreset.avPreset)
-        reverbUnit.wetDryMix = 0
+        // Wet-path-only Reverb Bandpass Filter (keeps dry track completely untouched)
+        let revHPF = reverbFilterEQ.bands[0]
+        revHPF.filterType = .highPass
+        revHPF.frequency = reverbLowCutHz
+        revHPF.bandwidth = 0.85
+        revHPF.bypass = false
+
+        let revLPF = reverbFilterEQ.bands[1]
+        revLPF.filterType = .lowPass
+        revLPF.frequency = reverbHighCutHz
+        revLPF.bandwidth = 0.85
+        revLPF.bypass = false
+
+        // Reverb (100% wet on parallel post-fader return bus; send gain controls exact blend & smooth tail spillover)
+        applyReverbPresetTuning()
+        reverbSendMixer.outputVolume = 0
 
         playerNode.volume = 1.0
     }
 
-    func attach(to engine: AVAudioEngine, mainMixer: AVAudioMixerNode) {
+    func attach(
+        to engine: AVAudioEngine,
+        mainMixer: AVAudioMixerNode,
+        dryBus: AVAudioNodeBus,
+        echoBus: AVAudioNodeBus,
+        reverbBus: AVAudioNodeBus
+    ) {
         engine.attach(playerNode)
         engine.attach(timePitchNode)
         engine.attach(eqUnit)
+        engine.attach(channelFaderMixer)
+
+        engine.attach(echoSendMixer)
         engine.attach(delayUnit)
+
+        engine.attach(reverbSendMixer)
+        engine.attach(reverbFilterEQ)
         engine.attach(reverbUnit)
-        engine.attach(outputMixer)
 
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)
+
+        // Pre-fader channel strip (Time/Pitch + 3-Band EQ + Sweeping Filter -> Channel Fader)
         engine.connect(playerNode, to: timePitchNode, format: format)
         engine.connect(timePitchNode, to: eqUnit, format: format)
-        engine.connect(eqUnit, to: delayUnit, format: format)
-        engine.connect(delayUnit, to: reverbUnit, format: format)
-        engine.connect(reverbUnit, to: outputMixer, format: format)
-        engine.connect(outputMixer, to: mainMixer, format: format)
+        engine.connect(eqUnit, to: channelFaderMixer, format: format)
+
+        // Post-fader parallel fan-out: Dry goes untouched straight to mainMixer;
+        // Echo and Reverb tap POST-EQ / POST-GAIN / POST-CROSSFADER so tails float naturally.
+        let dryPoint = AVAudioConnectionPoint(node: mainMixer, bus: dryBus)
+        let echoSendPoint = AVAudioConnectionPoint(node: echoSendMixer, bus: 0)
+        let reverbSendPoint = AVAudioConnectionPoint(node: reverbSendMixer, bus: 0)
+        engine.connect(channelFaderMixer, to: [dryPoint, echoSendPoint, reverbSendPoint], fromBus: 0, format: format)
+
+        // Echo wet return chain -> mainMixer
+        engine.connect(echoSendMixer, to: delayUnit, format: format)
+        engine.connect(delayUnit, to: mainMixer, fromBus: 0, toBus: echoBus, format: format)
+
+        // Reverb wet return chain (HPF ~250Hz + LPF ~7-9kHz ONLY on reverb) -> mainMixer
+        engine.connect(reverbSendMixer, to: reverbFilterEQ, format: format)
+        engine.connect(reverbFilterEQ, to: reverbUnit, format: format)
+        engine.connect(reverbUnit, to: mainMixer, fromBus: 0, toBus: reverbBus, format: format)
+
+        // Re-apply AudioUnit Reverb2 parameters once attached to the live engine graph
+        applyReverbPresetTuning()
+        updateReverbFilterBands()
+        updateReverbMix()
+        updateEchoMix()
     }
 
     var effectiveBPM: Double {
@@ -219,17 +299,17 @@ final class DeckController: ObservableObject, Identifiable {
         let pct = Int(((isReverbActive ? reverbWetDry : 0) * 100).rounded())
         switch pct {
         case 0: return "OFF"
-        case 1...33: return "LIGHT"
-        case 34...66: return "MED"
-        case 67...90: return "HEAVY"
-        default: return "MAX"
+        case 1...20: return "LIGHT"
+        case 21...42: return "MED"
+        case 43...60: return "HEAVY"
+        default: return "FULL"
         }
     }
 
     func setReverbLevel(_ value: Float) {
-        let clamped = min(1.0, max(0.0, value))
+        let clamped = min(Self.maxReverbWet, max(0.0, value))
         reverbWetDry = clamped
-        if clamped > 0.01 {
+        if clamped > 0.008 {
             if !isReverbActive { isReverbActive = true }
         } else {
             isReverbActive = false
@@ -239,7 +319,7 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     func setEchoLevel(_ value: Float) {
-        let clamped = min(1.0, max(0.0, value))
+        let clamped = min(Self.maxEchoWet, max(0.0, value))
         echoWetDry = clamped
         if clamped > 0.01 {
             if !isEchoActive { isEchoActive = true }
@@ -256,7 +336,7 @@ final class DeckController: ObservableObject, Identifiable {
             isReverbActive = false
         } else {
             if reverbWetDry < 0.05 {
-                reverbWetDry = 0.50
+                reverbWetDry = 0.38 // Balanced djay Hall sweet spot
             }
             isReverbActive = true
         }
@@ -267,7 +347,7 @@ final class DeckController: ObservableObject, Identifiable {
             isEchoActive = false
         } else {
             if echoWetDry < 0.05 {
-                echoWetDry = 0.40
+                echoWetDry = 0.35
             }
             isEchoActive = true
         }
@@ -282,7 +362,7 @@ final class DeckController: ObservableObject, Identifiable {
         } else {
             isWashActive = true
             reverbPreset = .cathedral
-            reverbWetDry = 0.68
+            reverbWetDry = 0.65
             isReverbActive = true
             echoDivision = .dotted
             echoFeedback = 0.58
@@ -298,8 +378,10 @@ final class DeckController: ObservableObject, Identifiable {
         reverbWetDry = 0.0
         isEchoActive = false
         echoWetDry = 0.0
-        echoFeedback = 0.42
+        echoFeedback = 0.44
         filterValue = 0.0
+        reverbLowCutHz = reverbPreset.defaultLowCutHz
+        reverbHighCutHz = reverbPreset.defaultHighCutHz
         eqLow = 0.0
         eqMid = 0.0
         eqHigh = 0.0
@@ -579,8 +661,28 @@ final class DeckController: ObservableObject, Identifiable {
     // MARK: - Periodic Tick (called by DJEngine)
 
     func tick(deltaTime: TimeInterval) {
-        guard isPlaying else { return }
+        guard isPlaying else {
+            if levelMeter > 0.01 {
+                levelMeter = max(0, levelMeter - Float(deltaTime * 3.5))
+            }
+            return
+        }
         updateCurrentTimeFromNode()
+
+        // Smooth visual VU level driven by precomputed waveform amplitude + subtle beat bounce
+        if let waveform = track?.waveform, !waveform.isEmpty, duration > 0 {
+            let ratio = max(0, min(0.999, currentTime / duration))
+            let idx = Int(ratio * Double(waveform.count))
+            let rawAmp = waveform[min(waveform.count - 1, idx)]
+            let beatPhase = (currentTime * (effectiveBPM / 60.0)).truncatingRemainder(dividingBy: 1.0)
+            let beatKick = Float(exp(-beatPhase * 5.0)) * 0.25
+            let target = min(1.0, max(0.08, rawAmp * 0.85 + beatKick))
+            if target > levelMeter {
+                levelMeter = target
+            } else {
+                levelMeter = max(target, levelMeter - Float(deltaTime * 2.2))
+            }
+        }
 
         // Rotate vinyl platter (33.3 RPM scaled by playbackRate)
         let rpm = 33.33 * Double(playbackRate)
@@ -693,7 +795,14 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     private func updateEchoMix() {
-        delayUnit.wetDryMix = isEchoActive ? min(75.0, max(0.0, echoWetDry * 75.0)) : 0.0
+        // Post-fader parallel send: setting send volume to 0 lets existing echo repeats fade naturally!
+        guard isEchoActive, echoWetDry > 0.005 else {
+            echoSendMixer.outputVolume = 0.0
+            return
+        }
+        let normalized = min(1.0, max(0.0, echoWetDry / Self.maxEchoWet))
+        let curvedGain = pow(normalized, 1.25) * Self.maxEchoWet
+        echoSendMixer.outputVolume = curvedGain
     }
 
     private func updateEchoDelayTime() {
@@ -704,7 +813,39 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     private func updateReverbMix() {
-        reverbUnit.wetDryMix = isReverbActive ? min(100.0, max(0.0, reverbWetDry * 100.0)) : 0.0
+        // Post-fader parallel send: lowering send gain keeps the existing Hall/Cathedral tail ringing smoothly.
+        // Perceptual exponent gives extra fine resolution for subtle light reverb (1–25%).
+        guard isReverbActive, reverbWetDry > 0.004 else {
+            reverbSendMixer.outputVolume = 0.0
+            return
+        }
+        let normalized = min(1.0, max(0.0, reverbWetDry / Self.maxReverbWet))
+        let curvedGain = pow(normalized, 1.30) * Self.maxReverbWet
+        reverbSendMixer.outputVolume = curvedGain
+    }
+
+    private func updateReverbFilterBands() {
+        let lowCut = min(800.0, max(120.0, reverbLowCutHz))
+        let highCut = min(14000.0, max(3500.0, reverbHighCutHz))
+        reverbFilterEQ.bands[0].frequency = lowCut
+        reverbFilterEQ.bands[1].frequency = highCut
+    }
+
+    private func applyReverbPresetTuning() {
+        // Load Apple factory base room geometry first, then refine into a djay-style lush smooth tail.
+        reverbUnit.loadFactoryPreset(reverbPreset.avPreset)
+        reverbUnit.wetDryMix = 100.0 // Parallel wet return bus is 100% wet
+
+        let au = reverbUnit.audioUnit
+        let setParam: (AudioUnitParameterID, AudioUnitParameterValue) -> Void = { paramID, value in
+            _ = AudioUnitSetParameter(au, paramID, kAudioUnitScope_Global, 0, value, 0)
+        }
+        setParam(kReverb2Param_DryWetMix, 100.0)
+        setParam(kReverb2Param_Gain, reverbPreset.tankGainDB)
+        setParam(kReverb2Param_MinDelayTime, reverbPreset.preDelaySeconds)
+        setParam(kReverb2Param_DecayTimeAt0Hz, reverbPreset.decayTimeAt0Hz)
+        setParam(kReverb2Param_DecayTimeAtNyquist, reverbPreset.decayTimeAtNyquist)
+        setParam(kReverb2Param_RandomizeReflections, 900.0) // Smooth dense reflections (1–1000 scale)
     }
 
     private func extractWaveform(from buffer: AVAudioPCMBuffer, sampleCount: Int) -> [Float] {
