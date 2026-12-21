@@ -484,7 +484,7 @@ final class DJEngine: ObservableObject {
 
     private func startTimer() {
         lastTickDate = Date()
-        displayTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let now = Date()
@@ -498,6 +498,8 @@ final class DJEngine: ObservableObject {
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        displayTimer = timer
     }
 
     func activeProtectedCachePaths() -> Set<String> {

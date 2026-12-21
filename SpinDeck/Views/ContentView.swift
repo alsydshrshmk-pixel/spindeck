@@ -40,6 +40,7 @@ struct ContentView: View {
                 switch selectedTab {
                 case .player:
                     PlayerView(
+                        deck: engine.deckA,
                         libraryStore: libraryStore,
                         onSwitchToDJ: {
                             withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
@@ -383,73 +384,7 @@ struct ContentView: View {
     // MARK: - Floating Apple Music Mini-Player & Tab Bar
 
     private var miniPlayerBar: some View {
-        let deck = engine.deckA
-        return HStack(spacing: 11) {
-            if let path = deck.track?.artworkPath, let uiImage = UIImage(contentsOfFile: path) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 40, height: 40)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else {
-                Image("SpinDeckLogo")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 40, height: 40)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(deck.track?.title ?? "Ready to Play")
-                    .font(.system(size: 13.5, weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Text(deck.track?.artist ?? "Tap a song in Library")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.68))
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                if deck.isPlaying {
-                    deck.pause()
-                } else {
-                    if engine.crossfader > -0.95 && !engine.deckB.isPlaying {
-                        engine.crossfader = -1.0
-                    }
-                    deck.play()
-                }
-            } label: {
-                Image(systemName: deck.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 34, height: 34)
-            }
-
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                engine.playNextTrack(autoAdvance: false)
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(engine.playbackQueue.isEmpty ? .gray : .white)
-                    .frame(width: 32, height: 32)
-            }
-            .disabled(engine.playbackQueue.isEmpty)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
-        )
-        .shadow(color: .black.opacity(0.42), radius: 14, y: 6)
-        .onTapGesture {
+        MiniPlayerBar(deck: engine.deckA, engine: engine) {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                 selectedTab = .player
@@ -582,3 +517,97 @@ struct ContentView: View {
         }
     }
 }
+
+private struct MiniPlayerBar: View {
+    @ObservedObject var deck: DeckController
+    @ObservedObject var engine: DJEngine
+    let onTap: () -> Void
+
+    private var progress: CGFloat {
+        guard deck.duration > 0 else { return 0 }
+        return CGFloat(min(1.0, max(0.0, deck.currentTime / deck.duration)))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 11) {
+                if let path = deck.track?.artworkPath, let uiImage = UIImage(contentsOfFile: path) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 40, height: 40)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    Image("SpinDeckLogo")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 40, height: 40)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(deck.track?.title ?? "Ready to Play")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(deck.track?.artist ?? "Tap a song in Library")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if deck.isPlaying {
+                        deck.pause()
+                    } else {
+                        if engine.crossfader > -0.95 && !engine.deckB.isPlaying {
+                            engine.crossfader = -1.0
+                        }
+                        deck.play()
+                    }
+                } label: {
+                    Image(systemName: deck.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    engine.playNextTrack(autoAdvance: false)
+                } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(engine.playbackQueue.isEmpty ? .gray : .white)
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(engine.playbackQueue.isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            // Subtle live playback progress hairline
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color.white.opacity(0.08))
+                    Rectangle()
+                        .fill(Color.cyan.opacity(0.85))
+                        .frame(width: geo.size.width * progress)
+                }
+            }
+            .frame(height: 2)
+        }
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.42), radius: 14, y: 6)
+        .onTapGesture(perform: onTap)
+    }
+}
+

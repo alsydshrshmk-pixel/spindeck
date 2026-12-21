@@ -6,6 +6,7 @@ import UIKit
 /// favorites, playlists, Up Next queue, and one-tap Reverb + Hybrid Dual-AI Stem Split sheet.
 struct PlayerView: View {
     @EnvironmentObject var engine: DJEngine
+    @ObservedObject var deck: DeckController
     @ObservedObject var libraryStore: TrackLibraryStore
     let onSwitchToDJ: () -> Void
     let onOpenDownloader: () -> Void
@@ -20,8 +21,6 @@ struct PlayerView: View {
     @State private var showPlaylistPicker = false
     @State private var newPlaylistName = ""
     @State private var showNewPlaylistAlert = false
-
-    private var deck: DeckController { engine.deckA }
 
     private var currentItem: LibraryTrackItem? {
         if let key = deck.track?.sourceFileKey {
