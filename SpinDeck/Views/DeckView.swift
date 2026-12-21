@@ -5,21 +5,34 @@ struct DeckView: View {
     let onImportAudio: () -> Void
     let onSync: () -> Void
 
-    @State private var showEQDrawer = false
+    enum DrawerTab: String, CaseIterable {
+        case fx = "FX"
+        case eq = "EQ"
+    }
+
+    @State private var showDrawer = false
+    @State private var selectedTab: DrawerTab = .fx
 
     var body: some View {
         VStack(spacing: 10) {
-            // Track Header & Load Menu
+            // Track Header: Title, BPM, Direct Files Button & Demo Menu
             HStack(spacing: 8) {
                 Circle()
                     .fill(deck.id.accentColor)
                     .frame(width: 10, height: 10)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(deck.track?.title ?? "No Track Loaded")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if deck.isLoading {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                                .tint(deck.id.accentColor)
+                        }
+                        Text(deck.isLoading ? "Loading audio..." : (deck.track?.title ?? "No Track Loaded"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
                     HStack(spacing: 6) {
                         Text(formatTime(deck.currentTime) + " / " + formatTime(deck.duration))
                             .font(.system(size: 10, design: .monospaced))
@@ -32,15 +45,22 @@ struct DeckView: View {
 
                 Spacer()
 
+                // Direct Files button (avoids Menu dismissal issues with .fileImporter on iOS)
+                Button {
+                    onImportAudio()
+                } label: {
+                    Label("Files", systemImage: "folder.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(deck.id.accentColor.opacity(0.22))
+                        .foregroundColor(deck.id.accentColor)
+                        .clipShape(Capsule())
+                }
+                .disabled(deck.isLoading)
+
+                // Demo Tracks Menu
                 Menu {
-                    Button {
-                        onImportAudio()
-                    } label: {
-                        Label("Load Audio File (Files)", systemImage: "folder")
-                    }
-
-                    Divider()
-
                     ForEach(DemoTrackPreset.allCases) { preset in
                         Button {
                             deck.loadDemoTrack(preset)
@@ -49,14 +69,24 @@ struct DeckView: View {
                         }
                     }
                 } label: {
-                    Label("Load", systemImage: "plus.circle.fill")
+                    Image(systemName: "music.note.list")
                         .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(deck.id.accentColor.opacity(0.2))
-                        .foregroundColor(deck.id.accentColor)
-                        .clipShape(Capsule())
+                        .padding(6)
+                        .background(Color.white.opacity(0.1))
+                        .foregroundColor(.white)
+                        .clipShape(Circle())
                 }
+            }
+
+            if let loadError = deck.loadError {
+                Text(loadError)
+                    .font(.system(size: 10))
+                    .foregroundColor(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.red.opacity(0.14))
+                    .cornerRadius(6)
             }
 
             // Interactive Waveform
@@ -65,7 +95,7 @@ struct DeckView: View {
             // Jog Wheel + Tempo Slider
             HStack(spacing: 12) {
                 JogWheelView(deck: deck)
-                    .frame(maxHeight: 155)
+                    .frame(maxHeight: 150)
 
                 VStack(spacing: 6) {
                     Text("TEMPO")
@@ -87,6 +117,7 @@ struct DeckView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
                         .background(Color.white.opacity(0.1))
+                        .foregroundColor(.white)
                         .cornerRadius(4)
 
                         Button(deck.isKeyLockEnabled ? "KEY ON" : "KEY OFF") {
@@ -103,7 +134,7 @@ struct DeckView: View {
                 .frame(width: 115)
             }
 
-            // Transport Controls: CUE, PLAY/PAUSE, SYNC, EQ/FX toggle
+            // Transport Controls: CUE, PLAY/PAUSE, SYNC, FX/EQ Drawer
             HStack(spacing: 8) {
                 Button {
                     deck.cueReturn()
@@ -128,6 +159,7 @@ struct DeckView: View {
                         .foregroundColor(.black)
                         .cornerRadius(8)
                 }
+                .disabled(!deck.hasPlayableAudio || deck.isLoading)
 
                 Button {
                     onSync()
@@ -143,16 +175,23 @@ struct DeckView: View {
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        showEQDrawer.toggle()
+                        showDrawer.toggle()
                     }
                 } label: {
-                    Label("EQ/FX", systemImage: "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(showEQDrawer ? Color.purple.opacity(0.45) : Color.white.opacity(0.1))
-                        .foregroundColor(.white)
-                        .cornerRadius(8)
+                    HStack(spacing: 4) {
+                        if deck.hasActiveFX {
+                            Circle()
+                                .fill(Color.purple)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text("FX/EQ")
+                            .font(.system(size: 11, weight: .heavy))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(showDrawer || deck.hasActiveFX ? Color.purple.opacity(0.45) : Color.white.opacity(0.1))
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
                 }
             }
 
@@ -196,17 +235,91 @@ struct DeckView: View {
                 }
             }
 
-            // Expandable EQ & FX Drawer
-            if showEQDrawer {
-                VStack(spacing: 8) {
-                    eqRow(title: "HIGH", value: $deck.eqHigh, range: -12...12, color: deck.id.accentColor)
-                    eqRow(title: "MID", value: $deck.eqMid, range: -12...12, color: deck.id.accentColor)
-                    eqRow(title: "LOW", value: $deck.eqLow, range: -12...12, color: deck.id.accentColor)
-                    eqRow(title: "FILTER", value: $deck.filterValue, range: -1...1, color: .purple)
-                    eqRow(title: "ECHO", value: $deck.echoWetDry, range: 0...1, color: .orange)
+            // Instant djay-style FX Pads Row (Always 1-tap accessible)
+            HStack(spacing: 6) {
+                Button {
+                    deck.toggleReverbPad()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10))
+                        Text("REVERB")
+                            .font(.system(size: 10, weight: .heavy))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(deck.isReverbActive ? Color.purple.opacity(0.75) : Color.white.opacity(0.08))
+                    .foregroundColor(deck.isReverbActive ? .white : .purple)
+                    .cornerRadius(7)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(deck.isReverbActive ? Color.purple : Color.clear, lineWidth: 1)
+                    )
+                }
+
+                Button {
+                    deck.toggleEchoPad()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 10))
+                        Text("ECHO")
+                            .font(.system(size: 10, weight: .heavy))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(deck.isEchoActive ? Color.orange.opacity(0.75) : Color.white.opacity(0.08))
+                    .foregroundColor(deck.isEchoActive ? .black : .orange)
+                    .cornerRadius(7)
+                }
+
+                Button {
+                    deck.toggleWashFX()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "wind")
+                            .font(.system(size: 10))
+                        Text("WASH")
+                            .font(.system(size: 10, weight: .heavy))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(deck.isWashActive ? Color.pink.opacity(0.8) : Color.white.opacity(0.08))
+                    .foregroundColor(deck.isWashActive ? .white : .pink)
+                    .cornerRadius(7)
+                }
+
+                Button {
+                    deck.resetAllFX()
+                } label: {
+                    Text("CLR")
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.08))
+                        .foregroundColor(.gray)
+                        .cornerRadius(7)
+                }
+            }
+
+            // Expandable Tabbed FX & EQ Rack
+            if showDrawer {
+                VStack(spacing: 10) {
+                    Picker("Section", selection: $selectedTab) {
+                        ForEach(DrawerTab.allCases, id: \.self) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if selectedTab == .fx {
+                        fxRackView
+                    } else {
+                        eqRackView
+                    }
                 }
                 .padding(10)
-                .background(Color.black.opacity(0.45))
+                .background(Color.black.opacity(0.5))
                 .cornerRadius(10)
             }
         }
@@ -219,21 +332,209 @@ struct DeckView: View {
         )
     }
 
-    private func eqRow(title: String, value: Binding<Float>, range: ClosedRange<Float>, color: Color) -> some View {
+    // MARK: - FX Rack (Reverb + Echo + Filter)
+
+    private var fxRackView: some View {
+        VStack(spacing: 10) {
+            // REVERB Section
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("REVERB", systemImage: "sparkles")
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.purple)
+
+                    Spacer()
+
+                    Text("\(Int((deck.isReverbActive ? deck.reverbWetDry : 0) * 100))%")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+
+                    Button(deck.isReverbActive ? "ON" : "OFF") {
+                        deck.toggleReverbPad()
+                    }
+                    .font(.system(size: 9, weight: .black))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(deck.isReverbActive ? Color.purple : Color.white.opacity(0.12))
+                    .foregroundColor(.white)
+                    .cornerRadius(4)
+                }
+
+                // 6 Reverb Preset Chips (Room, Plate, Chamber, Hall, Cathedral, Arena)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 5)], spacing: 5) {
+                    ForEach(ReverbPresetOption.allCases) { preset in
+                        let selected = deck.reverbPreset == preset
+                        Button {
+                            deck.reverbPreset = preset
+                            if !deck.isReverbActive {
+                                deck.reverbWetDry = max(deck.reverbWetDry, 0.42)
+                                deck.isReverbActive = true
+                            }
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(selected ? Color.purple.opacity(0.65) : Color.white.opacity(0.08))
+                                .foregroundColor(selected ? .white : .gray)
+                                .cornerRadius(6)
+                        }
+                    }
+                }
+
+                Slider(value: $deck.reverbWetDry, in: 0...1)
+                    .tint(.purple)
+            }
+            .padding(8)
+            .background(Color.white.opacity(0.04))
+            .cornerRadius(8)
+
+            // ECHO Section (BPM-Synced)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("ECHO (SYNC)", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.orange)
+
+                    Spacer()
+
+                    Text("\(Int((deck.isEchoActive ? deck.echoWetDry : 0) * 100))%")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+
+                    Button(deck.isEchoActive ? "ON" : "OFF") {
+                        deck.toggleEchoPad()
+                    }
+                    .font(.system(size: 9, weight: .black))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(deck.isEchoActive ? Color.orange : Color.white.opacity(0.12))
+                    .foregroundColor(deck.isEchoActive ? .black : .white)
+                    .cornerRadius(4)
+                }
+
+                HStack(spacing: 5) {
+                    ForEach(EchoBeatDivision.allCases) { div in
+                        let selected = deck.echoDivision == div
+                        Button {
+                            deck.echoDivision = div
+                        } label: {
+                            Text(div.rawValue)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(selected ? Color.orange.opacity(0.75) : Color.white.opacity(0.08))
+                                .foregroundColor(selected ? .black : .gray)
+                                .cornerRadius(5)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("MIX")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .frame(width: 28, alignment: .leading)
+                    Slider(value: $deck.echoWetDry, in: 0...1)
+                        .tint(.orange)
+                }
+
+                HStack(spacing: 8) {
+                    Text("FDBK")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .frame(width: 28, alignment: .leading)
+                    Slider(value: $deck.echoFeedback, in: 0...0.9)
+                        .tint(.yellow)
+                }
+            }
+            .padding(8)
+            .background(Color.white.opacity(0.04))
+            .cornerRadius(8)
+
+            // FILTER Section
+            HStack(spacing: 8) {
+                Text("LPF")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(deck.filterValue < -0.03 ? .cyan : .gray)
+                Slider(value: $deck.filterValue, in: -1...1)
+                    .tint(.cyan)
+                Text("HPF")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(deck.filterValue > 0.03 ? .pink : .gray)
+                Button("0") {
+                    deck.filterValue = 0
+                }
+                .font(.system(size: 9, weight: .bold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.1))
+                .foregroundColor(.white)
+                .cornerRadius(4)
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    // MARK: - 3-Band EQ Rack with Kill Buttons
+
+    private var eqRackView: some View {
+        VStack(spacing: 8) {
+            eqRow(
+                title: "HIGH",
+                value: $deck.eqHigh,
+                isKill: $deck.isHighKill,
+                color: deck.id.accentColor
+            )
+            eqRow(
+                title: "MID",
+                value: $deck.eqMid,
+                isKill: $deck.isMidKill,
+                color: deck.id.accentColor
+            )
+            eqRow(
+                title: "LOW",
+                value: $deck.eqLow,
+                isKill: $deck.isLowKill,
+                color: deck.id.accentColor
+            )
+        }
+    }
+
+    private func eqRow(title: String, value: Binding<Float>, isKill: Binding<Bool>, color: Color) -> some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundColor(.gray)
-                .frame(width: 44, alignment: .leading)
-            Slider(value: value, in: range)
+                .frame(width: 36, alignment: .leading)
+
+            Button("K") {
+                isKill.wrappedValue.toggle()
+            }
+            .font(.system(size: 9, weight: .black))
+            .frame(width: 22, height: 22)
+            .background(isKill.wrappedValue ? Color.red : Color.white.opacity(0.1))
+            .foregroundColor(isKill.wrappedValue ? .white : .gray)
+            .cornerRadius(4)
+
+            Slider(value: value, in: -12...12)
                 .tint(color)
+                .opacity(isKill.wrappedValue ? 0.35 : 1.0)
+
+            Text(String(format: "%+.0f", value.wrappedValue))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.white)
+                .frame(width: 26, alignment: .trailing)
+
             Button("0") {
                 value.wrappedValue = 0
+                isKill.wrappedValue = false
             }
             .font(.system(size: 9, weight: .bold))
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(Color.white.opacity(0.1))
+            .foregroundColor(.white)
             .cornerRadius(4)
         }
     }

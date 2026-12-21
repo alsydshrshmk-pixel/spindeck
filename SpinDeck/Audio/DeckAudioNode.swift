@@ -1,6 +1,16 @@
 import AVFoundation
 import Combine
+import CoreMedia
 import Foundation
+
+struct DecodedTrackResult: Sendable {
+    let localFileURL: URL
+    let duration: TimeInterval
+    let totalFrames: AVAudioFramePosition
+    let sampleRate: Double
+    let bpm: Double
+    let waveform: [Float]
+}
 
 @MainActor
 final class DeckController: ObservableObject, Identifiable {
@@ -9,6 +19,8 @@ final class DeckController: ObservableObject, Identifiable {
     // Playback & Track State
     @Published var track: TrackInfo?
     @Published var isPlaying: Bool = false
+    @Published var isLoading: Bool = false
+    @Published var loadError: String?
     @Published var currentTime: TimeInterval = 0
     @Published var duration: TimeInterval = 0
     @Published var rotationAngle: Double = 0
@@ -16,7 +28,10 @@ final class DeckController: ObservableObject, Identifiable {
 
     // Tempo & Sync
     @Published var playbackRate: Float = 1.0 { // 0.80 ... 1.20
-        didSet { updateRate() }
+        didSet {
+            updateRate()
+            updateEchoDelayTime()
+        }
     }
     @Published var isKeyLockEnabled: Bool = true {
         didSet { updateRate() }
@@ -27,13 +42,22 @@ final class DeckController: ObservableObject, Identifiable {
         didSet { onVolumeNeedsUpdate?() }
     }
     @Published var eqLow: Float = 0.0 {
-        didSet { eqUnit.bands[0].gain = eqLow }
+        didSet { updateEQBands() }
     }
     @Published var eqMid: Float = 0.0 {
-        didSet { eqUnit.bands[1].gain = eqMid }
+        didSet { updateEQBands() }
     }
     @Published var eqHigh: Float = 0.0 {
-        didSet { eqUnit.bands[2].gain = eqHigh }
+        didSet { updateEQBands() }
+    }
+    @Published var isLowKill: Bool = false {
+        didSet { updateEQBands() }
+    }
+    @Published var isMidKill: Bool = false {
+        didSet { updateEQBands() }
+    }
+    @Published var isHighKill: Bool = false {
+        didSet { updateEQBands() }
     }
 
     // Filter (-1.0 LPF ... 0.0 Off ... +1.0 HPF)
@@ -41,35 +65,80 @@ final class DeckController: ObservableObject, Identifiable {
         didSet { updateFilter() }
     }
 
-    // Echo FX (0 ... 100%)
-    @Published var echoWetDry: Float = 0.0 {
-        didSet { delayUnit.wetDryMix = echoWetDry * 65.0 }
+    // Echo / Delay FX (BPM-synced)
+    @Published var isEchoActive: Bool = false {
+        didSet { updateEchoMix() }
     }
+    @Published var echoWetDry: Float = 0.0 {
+        didSet {
+            if echoWetDry > 0.01 && !isEchoActive {
+                isEchoActive = true
+            } else if echoWetDry <= 0.005 && isEchoActive {
+                isEchoActive = false
+            }
+            updateEchoMix()
+        }
+    }
+    @Published var echoFeedback: Float = 0.42 {
+        didSet { delayUnit.feedback = min(88.0, max(0.0, echoFeedback * 90.0)) }
+    }
+    @Published var echoDivision: EchoBeatDivision = .dotted {
+        didSet { updateEchoDelayTime() }
+    }
+
+    // Reverb FX (djay-style presets)
+    @Published var isReverbActive: Bool = false {
+        didSet { updateReverbMix() }
+    }
+    @Published var reverbWetDry: Float = 0.0 {
+        didSet {
+            if reverbWetDry > 0.01 && !isReverbActive {
+                isReverbActive = true
+            } else if reverbWetDry <= 0.005 && isReverbActive {
+                isReverbActive = false
+            }
+            updateReverbMix()
+        }
+    }
+    @Published var reverbPreset: ReverbPresetOption = .hall {
+        didSet {
+            reverbUnit.loadFactoryPreset(reverbPreset.avPreset)
+            updateReverbMix()
+        }
+    }
+
+    // One-tap Transition Wash state
+    @Published var isWashActive: Bool = false
 
     // Hot Cues (4 slots, stored in seconds)
     @Published var hotCues: [TimeInterval?] = [nil, nil, nil, nil]
 
-    // Loop (in beats: 1, 2, 4, 8)
+    // Loop (in beats: 2, 4, 8)
     @Published var isLoopActive: Bool = false
     @Published var loopBeats: Double = 4
     private var loopStartFrame: AVAudioFramePosition = 0
     private var loopEndFrame: AVAudioFramePosition = 0
 
-    // Audio Nodes
+    // Audio Nodes:
+    // playerNode -> timePitchNode -> eqUnit -> delayUnit -> reverbUnit -> outputMixer -> mainMixer
     let playerNode = AVAudioPlayerNode()
     let timePitchNode = AVAudioUnitTimePitch()
     let eqUnit = AVAudioUnitEQ(numberOfBands: 4) // 0: Low, 1: Mid, 2: High, 3: Filter
     let delayUnit = AVAudioUnitDelay()
+    let reverbUnit = AVAudioUnitReverb()
     let outputMixer = AVAudioMixerNode()
 
     var onVolumeNeedsUpdate: (() -> Void)?
+    var onBeforePlay: (() -> Void)?
 
-    private var audioFile: AVAudioFile?
+    private var playbackFile: AVAudioFile?
+    private var cachedFileURL: URL?
     private var pcmBuffer: AVAudioPCMBuffer?
     private var sampleRate: Double = 44100
     private var totalFrames: AVAudioFramePosition = 0
     private var startFrameOffset: AVAudioFramePosition = 0
     private var scheduleGeneration: Int = 0
+    private var loadGeneration: Int = 0
 
     init(id: DeckID) {
         self.id = id
@@ -103,14 +172,20 @@ final class DeckController: ObservableObject, Identifiable {
         let filter = eqUnit.bands[3]
         filter.filterType = .lowPass
         filter.frequency = 20000
-        filter.bandwidth = 0.7
+        filter.bandwidth = 0.75
         filter.bypass = true
 
-        // Echo / Delay
-        delayUnit.delayTime = 0.375
+        // Echo / Delay (BPM-synced)
+        delayUnit.delayTime = 0.36
         delayUnit.feedback = 38
         delayUnit.lowPassCutoff = 12000
         delayUnit.wetDryMix = 0
+
+        // Reverb (djay-style lush spaces)
+        reverbUnit.loadFactoryPreset(reverbPreset.avPreset)
+        reverbUnit.wetDryMix = 0
+
+        playerNode.volume = 1.0
     }
 
     func attach(to engine: AVAudioEngine, mainMixer: AVAudioMixerNode) {
@@ -118,13 +193,15 @@ final class DeckController: ObservableObject, Identifiable {
         engine.attach(timePitchNode)
         engine.attach(eqUnit)
         engine.attach(delayUnit)
+        engine.attach(reverbUnit)
         engine.attach(outputMixer)
 
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)
         engine.connect(playerNode, to: timePitchNode, format: format)
         engine.connect(timePitchNode, to: eqUnit, format: format)
         engine.connect(eqUnit, to: delayUnit, format: format)
-        engine.connect(delayUnit, to: outputMixer, format: format)
+        engine.connect(delayUnit, to: reverbUnit, format: format)
+        engine.connect(reverbUnit, to: outputMixer, format: format)
         engine.connect(outputMixer, to: mainMixer, format: format)
     }
 
@@ -132,66 +209,155 @@ final class DeckController: ObservableObject, Identifiable {
         (track?.bpm ?? 120.0) * Double(playbackRate)
     }
 
-    // MARK: - Loading Audio
+    var hasActiveFX: Bool {
+        isReverbActive || isEchoActive || isWashActive || abs(filterValue) >= 0.03
+            || isLowKill || isMidKill || isHighKill
+            || abs(eqLow) > 0.2 || abs(eqMid) > 0.2 || abs(eqHigh) > 0.2
+    }
 
-    func loadFile(url: URL) throws {
-        stop()
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessing { url.stopAccessingSecurityScopedResource() }
-        }
+    // MARK: - FX Quick Actions (djay style)
 
-        let file = try AVAudioFile(forReading: url)
-        let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
-        let frameCount = AVAudioFrameCount(
-            Double(file.length) * (44100.0 / file.processingFormat.sampleRate)
-        )
-
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frameCount, 1)) else {
-            throw NSError(domain: "SpinDeck", code: -1, userInfo: [NSLocalizedDescriptionKey: "Could not allocate audio buffer"])
-        }
-
-        // Convert to standard 44.1kHz stereo float buffer for reliable pitch/time processing
-        if let converter = AVAudioConverter(from: file.processingFormat, to: format) {
-            let sourceBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
-            try file.read(into: sourceBuffer)
-            var error: NSError?
-            var hasRead = false
-            converter.convert(to: buffer, error: &error) { _, outStatus in
-                if hasRead {
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                hasRead = true
-                outStatus.pointee = .haveData
-                return sourceBuffer
+    func toggleReverbPad() {
+        if isReverbActive {
+            isReverbActive = false
+        } else {
+            if reverbWetDry < 0.05 {
+                reverbWetDry = 0.45
             }
-            if let error { throw error }
+            isReverbActive = true
+        }
+    }
+
+    func toggleEchoPad() {
+        if isEchoActive {
+            isEchoActive = false
+        } else {
+            if echoWetDry < 0.05 {
+                echoWetDry = 0.40
+            }
+            isEchoActive = true
+        }
+    }
+
+    func toggleWashFX() {
+        if isWashActive {
+            isWashActive = false
+            isReverbActive = false
+            isEchoActive = false
+            filterValue = 0.0
+        } else {
+            isWashActive = true
+            reverbPreset = .cathedral
+            reverbWetDry = 0.68
+            isReverbActive = true
+            echoDivision = .dotted
+            echoFeedback = 0.58
+            echoWetDry = 0.45
+            isEchoActive = true
+            filterValue = 0.28 // Gentle high-pass for smooth transition out
+        }
+    }
+
+    func resetAllFX() {
+        isWashActive = false
+        isReverbActive = false
+        reverbWetDry = 0.0
+        isEchoActive = false
+        echoWetDry = 0.0
+        echoFeedback = 0.42
+        filterValue = 0.0
+        eqLow = 0.0
+        eqMid = 0.0
+        eqHigh = 0.0
+        isLowKill = false
+        isMidKill = false
+        isHighKill = false
+    }
+
+    // MARK: - Loading Audio (Streaming, Multi-Format, Memory-Safe)
+
+    func loadFile(url: URL) async throws {
+        loadGeneration += 1
+        let thisGen = loadGeneration
+
+        isLoading = true
+        loadError = nil
+        defer {
+            if self.loadGeneration == thisGen {
+                self.isLoading = false
+            }
         }
 
-        self.audioFile = file
-        self.pcmBuffer = buffer
-        self.sampleRate = 44100
-        self.totalFrames = AVAudioFramePosition(buffer.frameLength)
-        self.duration = Double(totalFrames) / sampleRate
+        // 1. Safely copy from Files / iCloud Drive / third-party provider while security-scoped access is active
+        let accessing = url.startAccessingSecurityScopedResource()
+        let copiedSourceURL: URL
+        do {
+            copiedSourceURL = try Self.copyToCache(url: url, deckID: id.rawValue)
+            if accessing { url.stopAccessingSecurityScopedResource() }
+        } catch {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+            self.loadError = error.localizedDescription
+            throw error
+        }
+
+        // 2. Decode on a background task to a standard 44.1kHz stereo Float32 .caf for rock-solid DJ seeking & low RAM
+        let deckRawID = id.rawValue
+        let decoded: DecodedTrackResult
+        do {
+            decoded = try await Task.detached(priority: .userInitiated) {
+                try await Self.decodeAudioToCAF(sourceURL: copiedSourceURL, deckID: deckRawID)
+            }.value
+        } catch {
+            try? FileManager.default.removeItem(at: copiedSourceURL)
+            self.loadError = error.localizedDescription
+            throw error
+        }
+
+        try? FileManager.default.removeItem(at: copiedSourceURL)
+
+        // Ignore stale load if user picked another track while decoding
+        guard self.loadGeneration == thisGen else {
+            try? FileManager.default.removeItem(at: decoded.localFileURL)
+            return
+        }
+
+        // 3. Open the decoded .caf file for streaming playback
+        let avFile = try AVAudioFile(forReading: decoded.localFileURL)
+        stop()
+
+        if let oldCached = self.cachedFileURL, oldCached != decoded.localFileURL {
+            try? FileManager.default.removeItem(at: oldCached)
+        }
+
+        self.pcmBuffer = nil
+        self.playbackFile = avFile
+        self.cachedFileURL = decoded.localFileURL
+        self.sampleRate = decoded.sampleRate
+        self.totalFrames = decoded.totalFrames
+        self.duration = decoded.duration
         self.currentTime = 0
         self.startFrameOffset = 0
         self.hotCues = [nil, nil, nil, nil]
         self.isLoopActive = false
+        self.playbackRate = 1.0
 
-        let waveform = extractWaveform(from: buffer, sampleCount: 160)
         let name = url.deletingPathExtension().lastPathComponent
         self.track = TrackInfo(
             title: name,
-            artist: "Local Audio",
-            duration: duration,
-            bpm: 124.0,
-            waveform: waveform
+            artist: "Files Audio",
+            duration: decoded.duration,
+            bpm: decoded.bpm,
+            waveform: decoded.waveform
         )
+        updateEchoDelayTime()
     }
 
     func loadDemoTrack(_ preset: DemoTrackPreset) {
+        loadGeneration += 1
+        isLoading = false
+        loadError = nil
         stop()
+
         let sr: Double = 44100
         let loopDuration: Double = 32.0 // 32 seconds seamless synthesized groove
         let frameCount = AVAudioFrameCount(sr * loopDuration)
@@ -238,7 +404,12 @@ final class DeckController: ObservableObject, Identifiable {
             }
         }
 
-        self.audioFile = nil
+        if let oldCached = self.cachedFileURL {
+            try? FileManager.default.removeItem(at: oldCached)
+            self.cachedFileURL = nil
+        }
+
+        self.playbackFile = nil
         self.pcmBuffer = buffer
         self.sampleRate = sr
         self.totalFrames = AVAudioFramePosition(frameCount)
@@ -247,6 +418,7 @@ final class DeckController: ObservableObject, Identifiable {
         self.startFrameOffset = 0
         self.hotCues = [0.0, beatDuration * 8, beatDuration * 16, beatDuration * 24]
         self.isLoopActive = false
+        self.playbackRate = 1.0
 
         let waveform = extractWaveform(from: buffer, sampleCount: 160)
         self.track = TrackInfo(
@@ -256,9 +428,14 @@ final class DeckController: ObservableObject, Identifiable {
             bpm: preset.bpm,
             waveform: waveform
         )
+        updateEchoDelayTime()
     }
 
     // MARK: - Transport
+
+    var hasPlayableAudio: Bool {
+        playbackFile != nil || pcmBuffer != nil
+    }
 
     func togglePlay() {
         if isPlaying {
@@ -269,9 +446,11 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     func play() {
-        guard pcmBuffer != nil else { return }
+        guard hasPlayableAudio, totalFrames > 0 else { return }
+        onBeforePlay?()
         if currentTime >= duration - 0.05 {
-            seek(to: 0)
+            currentTime = 0
+            startFrameOffset = 0
         }
         scheduleFromCurrentOffset()
         playerNode.play()
@@ -294,10 +473,12 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     func seek(to time: TimeInterval) {
+        guard duration > 0 else { return }
         let clamped = max(0, min(time, max(0, duration - 0.02)))
         currentTime = clamped
         startFrameOffset = AVAudioFramePosition(clamped * sampleRate)
         if isPlaying {
+            onBeforePlay?()
             scheduleFromCurrentOffset()
             playerNode.play()
         }
@@ -312,7 +493,7 @@ final class DeckController: ObservableObject, Identifiable {
     // MARK: - Hot Cues & Loops
 
     func triggerHotCue(index: Int) {
-        guard index >= 0 && index < hotCues.count, pcmBuffer != nil else { return }
+        guard index >= 0 && index < hotCues.count, hasPlayableAudio else { return }
         if let saved = hotCues[index] {
             seek(to: saved)
             if !isPlaying {
@@ -329,13 +510,13 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     func toggleLoop(beats: Double) {
-        loopBeats = beats
-        if isLoopActive {
+        if isLoopActive && loopBeats == beats {
             isLoopActive = false
             return
         }
-        guard pcmBuffer != nil else { return }
-        let bpm = track?.bpm ?? 120.0
+        loopBeats = beats
+        guard hasPlayableAudio else { return }
+        let bpm = max(40.0, track?.bpm ?? 120.0)
         let loopSeconds = (60.0 / bpm) * beats
         let start = currentTime
         let end = min(duration, start + loopSeconds)
@@ -372,42 +553,56 @@ final class DeckController: ObservableObject, Identifiable {
             if currentTime >= loopEndSec {
                 seek(to: loopStartSec)
             }
-        } else if currentTime >= duration - 0.05 {
-            // Auto-loop demo tracks or stop at end
+        } else if currentTime >= duration - 0.08 {
             pause()
             seek(to: 0)
         }
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Audio Scheduling
 
     private func scheduleFromCurrentOffset() {
-        guard let buffer = pcmBuffer else { return }
         scheduleGeneration += 1
         let gen = scheduleGeneration
         playerNode.stop()
 
+        guard totalFrames > 0 else { return }
         let startFrame = max(0, min(startFrameOffset, totalFrames - 1))
-        let remainingFrames = AVAudioFrameCount(totalFrames - startFrame)
-        guard remainingFrames > 0 else { return }
+        let remaining = totalFrames - startFrame
+        guard remaining > 0 else { return }
+        let remainingCount = AVAudioFrameCount(min(remaining, Int64(UInt32.max)))
 
-        guard let slice = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: remainingFrames) else { return }
-        slice.frameLength = remainingFrames
+        if let file = playbackFile {
+            // Memory-safe streaming directly from decoded 44.1kHz stereo Float32 .caf file
+            playerNode.scheduleSegment(
+                file,
+                startingFrame: startFrame,
+                frameCount: remainingCount,
+                at: nil
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.scheduleGeneration == gen else { return }
+                }
+            }
+        } else if let buffer = pcmBuffer {
+            // Demo groove buffer
+            guard let slice = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: remainingCount) else { return }
+            slice.frameLength = remainingCount
 
-        if let srcL = buffer.floatChannelData?[0],
-           let srcR = buffer.floatChannelData?[1],
-           let dstL = slice.floatChannelData?[0],
-           let dstR = slice.floatChannelData?[1] {
-            let offset = Int(startFrame)
-            let count = Int(remainingFrames)
-            dstL.update(from: srcL.advanced(by: offset), count: count)
-            dstR.update(from: srcR.advanced(by: offset), count: count)
-        }
+            if let srcL = buffer.floatChannelData?[0],
+               let srcR = buffer.floatChannelData?[1],
+               let dstL = slice.floatChannelData?[0],
+               let dstR = slice.floatChannelData?[1] {
+                let offset = Int(startFrame)
+                let count = Int(remainingCount)
+                dstL.update(from: srcL.advanced(by: offset), count: count)
+                dstR.update(from: srcR.advanced(by: offset), count: count)
+            }
 
-        playerNode.scheduleBuffer(slice, at: nil, options: []) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.scheduleGeneration == gen else { return }
-                // Natural completion handled by tick()
+            playerNode.scheduleBuffer(slice, at: nil, options: []) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.scheduleGeneration == gen else { return }
+                }
             }
         }
     }
@@ -417,14 +612,22 @@ final class DeckController: ObservableObject, Identifiable {
               let playerTime = playerNode.playerTime(forNodeTime: nodeTime) else {
             return
         }
-        let playedFrames = AVAudioFramePosition(playerTime.sampleTime)
+        let playedFrames = max(0, AVAudioFramePosition(playerTime.sampleTime))
         let currentFrame = startFrameOffset + playedFrames
         currentTime = min(duration, max(0, Double(currentFrame) / sampleRate))
     }
 
+    // MARK: - DSP Parameter Updates
+
     private func updateRate() {
         timePitchNode.rate = playbackRate
         timePitchNode.pitch = isKeyLockEnabled ? 0 : (1200.0 * log2(playbackRate))
+    }
+
+    private func updateEQBands() {
+        eqUnit.bands[0].gain = isLowKill ? -24.0 : eqLow
+        eqUnit.bands[1].gain = isMidKill ? -24.0 : eqMid
+        eqUnit.bands[2].gain = isHighKill ? -24.0 : eqHigh
     }
 
     private func updateFilter() {
@@ -432,18 +635,33 @@ final class DeckController: ObservableObject, Identifiable {
         if abs(filterValue) < 0.03 {
             band.bypass = true
         } else if filterValue < 0 {
-            // Low-pass sweep from 18kHz down to 250Hz
+            // Low-pass sweep from 18kHz down to 220Hz
             band.bypass = false
             band.filterType = .lowPass
             let normalized = Double(1.0 + filterValue) // 0.0 .. 1.0
-            band.frequency = Float(250.0 * pow(72.0, normalized))
+            band.frequency = Float(220.0 * pow(82.0, normalized))
         } else {
-            // High-pass sweep from 40Hz up to 5kHz
+            // High-pass sweep from 40Hz up to 5.5kHz
             band.bypass = false
             band.filterType = .highPass
             let normalized = Double(filterValue)
-            band.frequency = Float(40.0 * pow(125.0, normalized))
+            band.frequency = Float(40.0 * pow(137.0, normalized))
         }
+    }
+
+    private func updateEchoMix() {
+        delayUnit.wetDryMix = isEchoActive ? min(75.0, max(0.0, echoWetDry * 75.0)) : 0.0
+    }
+
+    private func updateEchoDelayTime() {
+        let bpm = max(60.0, effectiveBPM)
+        let beatSec = 60.0 / bpm
+        let delaySec = beatSec * echoDivision.beats
+        delayUnit.delayTime = min(2.0, max(0.05, delaySec))
+    }
+
+    private func updateReverbMix() {
+        reverbUnit.wetDryMix = isReverbActive ? min(100.0, max(0.0, reverbWetDry * 100.0)) : 0.0
     }
 
     private func extractWaveform(from buffer: AVAudioPCMBuffer, sampleCount: Int) -> [Float] {
@@ -458,7 +676,6 @@ final class DeckController: ObservableObject, Identifiable {
             let start = i * chunkSize
             let end = min(total, start + chunkSize)
             var peak: Float = 0
-            // Stride by 8 for fast extraction
             var idx = start
             while idx < end {
                 let v = abs(data[idx])
@@ -468,5 +685,345 @@ final class DeckController: ObservableObject, Identifiable {
             peaks.append(min(1.0, max(0.06, peak)))
         }
         return peaks
+    }
+
+    // MARK: - Background File Copy & Multi-Format Decoder
+
+    nonisolated private static func cacheDirectory() throws -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("SpinDeckImports", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    nonisolated private static func copyToCache(url: URL, deckID: String) throws -> URL {
+        let dir = try cacheDirectory()
+        let ext = url.pathExtension.isEmpty ? "audio" : url.pathExtension
+        let destURL = dir.appendingPathComponent("src_\(deckID)_\(UUID().uuidString).\(ext)")
+
+        var coordinationError: NSError?
+        var copyError: Error?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { readableURL in
+            do {
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.copyItem(at: readableURL, to: destURL)
+            } catch {
+                copyError = error
+            }
+        }
+
+        if let coordinationError { throw coordinationError }
+        if let copyError { throw copyError }
+        return destURL
+    }
+
+    nonisolated private static func decodeAudioToCAF(sourceURL: URL, deckID: String) async throws -> DecodedTrackResult {
+        let dir = try cacheDirectory()
+        let outURL = dir.appendingPathComponent("deck_\(deckID)_\(UUID().uuidString).caf")
+
+        // Try AVAssetReader first (supports MP3, M4A, AAC, WAV, AIFF, FLAC, ALAC, MP4, MOV)
+        do {
+            return try await decodeWithAssetReader(sourceURL: sourceURL, outURL: outURL)
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            // Fallback to chunked AVAudioFile + AVAudioConverter
+            return try decodeWithAudioFileFallback(sourceURL: sourceURL, outURL: outURL)
+        }
+    }
+
+    nonisolated private static func decodeWithAssetReader(sourceURL: URL, outURL: URL) async throws -> DecodedTrackResult {
+        let asset = AVURLAsset(url: sourceURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = audioTracks.first else {
+            throw NSError(
+                domain: "SpinDeck",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: "No audio track found in selected file."]
+            )
+        }
+
+        let targetSR: Double = 44100.0
+        let reader = try AVAssetReader(asset: asset)
+        let readerSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: targetSR,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: readerSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            throw NSError(
+                domain: "SpinDeck",
+                code: -11,
+                userInfo: [NSLocalizedDescriptionKey: "Cannot read audio format of selected file."]
+            )
+        }
+        reader.add(output)
+
+        let outFileSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: targetSR,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let outFile = try AVAudioFile(
+            forWriting: outURL,
+            settings: outFileSettings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let writeFormat = outFile.processingFormat
+
+        guard reader.startReading() else {
+            throw reader.error ?? NSError(
+                domain: "SpinDeck",
+                code: -12,
+                userInfo: [NSLocalizedDescriptionKey: "Could not start decoding audio file (DRM or unsupported format)."]
+            )
+        }
+
+        var totalFramesWritten: AVAudioFramePosition = 0
+        var chunkPeaks: [Float] = []
+        chunkPeaks.reserveCapacity(4000)
+
+        while let sampleBuffer = output.copyNextSampleBuffer() {
+            var blockBuffer: CMBlockBuffer?
+            var audioBufferList = AudioBufferList()
+            let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sampleBuffer,
+                bufferListSizeNeededOut: nil,
+                bufferListOut: &audioBufferList,
+                bufferListSize: MemoryLayout<AudioBufferList>.size,
+                blockBufferAllocator: nil,
+                blockBufferMemoryAllocator: nil,
+                flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+                blockBufferOut: &blockBuffer
+            )
+            guard status == noErr,
+                  let dataPtr = audioBufferList.mBuffers.mData else {
+                continue
+            }
+
+            let byteCount = Int(audioBufferList.mBuffers.mDataByteSize)
+            let floatCount = byteCount / MemoryLayout<Float>.size
+            let frameCount = floatCount / 2
+            guard frameCount > 0 else { continue }
+
+            let srcFloats = dataPtr.assumingMemoryBound(to: Float.self)
+            guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: writeFormat, frameCapacity: AVAudioFrameCount(frameCount)) else {
+                continue
+            }
+            pcmBuf.frameLength = AVAudioFrameCount(frameCount)
+
+            if let dstL = pcmBuf.floatChannelData?[0], let dstR = pcmBuf.floatChannelData?[1] {
+                var peak: Float = 0
+                for i in 0..<frameCount {
+                    let l = srcFloats[i * 2]
+                    let r = srcFloats[i * 2 + 1]
+                    dstL[i] = l
+                    dstR[i] = r
+                    let a = abs(l)
+                    if a > peak { peak = a }
+                }
+                chunkPeaks.append(peak)
+            }
+
+            try outFile.write(from: pcmBuf)
+            totalFramesWritten += AVAudioFramePosition(frameCount)
+        }
+
+        if reader.status == .failed {
+            throw reader.error ?? NSError(
+                domain: "SpinDeck",
+                code: -13,
+                userInfo: [NSLocalizedDescriptionKey: "Decoding failed for selected audio file."]
+            )
+        }
+
+        guard totalFramesWritten > 0 else {
+            throw NSError(
+                domain: "SpinDeck",
+                code: -14,
+                userInfo: [NSLocalizedDescriptionKey: "Selected audio file contains no playable audio."]
+            )
+        }
+
+        let duration = Double(totalFramesWritten) / targetSR
+        let waveform = downsamplePeaks(chunkPeaks, to: 160)
+        let bpm = estimateBPM(from: chunkPeaks, duration: duration)
+
+        return DecodedTrackResult(
+            localFileURL: outURL,
+            duration: duration,
+            totalFrames: totalFramesWritten,
+            sampleRate: targetSR,
+            bpm: bpm,
+            waveform: waveform
+        )
+    }
+
+    nonisolated private static func decodeWithAudioFileFallback(sourceURL: URL, outURL: URL) throws -> DecodedTrackResult {
+        let inFile = try AVAudioFile(forReading: sourceURL)
+        let targetSR: Double = 44100.0
+        guard let targetFormat = AVAudioFormat(standardFormatWithSampleRate: targetSR, channels: 2) else {
+            throw NSError(domain: "SpinDeck", code: -20, userInfo: [NSLocalizedDescriptionKey: "Unsupported audio format."])
+        }
+
+        let outFileSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: targetSR,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let outFile = try AVAudioFile(
+            forWriting: outURL,
+            settings: outFileSettings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+
+        let chunkSize: AVAudioFrameCount = 32768
+        let converter = AVAudioConverter(from: inFile.processingFormat, to: targetFormat)
+        let ratio = targetSR / max(1.0, inFile.processingFormat.sampleRate)
+        let outCapacity = AVAudioFrameCount(Double(chunkSize) * ratio) + 1024
+
+        var totalFramesWritten: AVAudioFramePosition = 0
+        var chunkPeaks: [Float] = []
+
+        while true {
+            guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFile.processingFormat, frameCapacity: chunkSize) else { break }
+            do {
+                try inFile.read(into: inBuf, frameCount: chunkSize)
+            } catch {
+                break
+            }
+            if inBuf.frameLength == 0 { break }
+
+            let bufferToWrite: AVAudioPCMBuffer
+            if let converter, inFile.processingFormat != targetFormat {
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { break }
+                var convError: NSError?
+                var didSupply = false
+                converter.convert(to: outBuf, error: &convError) { _, outStatus in
+                    if didSupply {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    didSupply = true
+                    outStatus.pointee = .haveData
+                    return inBuf
+                }
+                if convError != nil || outBuf.frameLength == 0 { continue }
+                bufferToWrite = outBuf
+            } else {
+                bufferToWrite = inBuf
+            }
+
+            if let ch0 = bufferToWrite.floatChannelData?[0] {
+                var peak: Float = 0
+                let count = Int(bufferToWrite.frameLength)
+                var i = 0
+                while i < count {
+                    let v = abs(ch0[i])
+                    if v > peak { peak = v }
+                    i += 16
+                }
+                chunkPeaks.append(peak)
+            }
+
+            try outFile.write(from: bufferToWrite)
+            totalFramesWritten += AVAudioFramePosition(bufferToWrite.frameLength)
+        }
+
+        guard totalFramesWritten > 0 else {
+            throw NSError(
+                domain: "SpinDeck",
+                code: -21,
+                userInfo: [NSLocalizedDescriptionKey: "Could not decode this audio file. Try MP3, M4A, or WAV."]
+            )
+        }
+
+        let duration = Double(totalFramesWritten) / targetSR
+        let waveform = downsamplePeaks(chunkPeaks, to: 160)
+        let bpm = estimateBPM(from: chunkPeaks, duration: duration)
+
+        return DecodedTrackResult(
+            localFileURL: outURL,
+            duration: duration,
+            totalFrames: totalFramesWritten,
+            sampleRate: targetSR,
+            bpm: bpm,
+            waveform: waveform
+        )
+    }
+
+    nonisolated private static func downsamplePeaks(_ raw: [Float], to count: Int) -> [Float] {
+        guard !raw.isEmpty, count > 0 else { return Array(repeating: 0.2, count: max(1, count)) }
+        var result: [Float] = []
+        result.reserveCapacity(count)
+        let bucket = Double(raw.count) / Double(count)
+        for i in 0..<count {
+            let start = Int(Double(i) * bucket)
+            let end = min(raw.count, max(start + 1, Int(Double(i + 1) * bucket)))
+            var peak: Float = 0
+            for j in start..<end {
+                if raw[j] > peak { peak = raw[j] }
+            }
+            result.append(min(1.0, max(0.06, peak)))
+        }
+        return result
+    }
+
+    nonisolated private static func estimateBPM(from peaks: [Float], duration: TimeInterval) -> Double {
+        guard peaks.count > 64, duration > 10.0 else { return 124.0 }
+        let framesPerSec = Double(peaks.count) / duration
+        // Compute simple positive energy flux
+        var flux = [Float](repeating: 0, count: peaks.count)
+        for i in 1..<peaks.count {
+            let d = peaks[i] - peaks[i - 1]
+            flux[i] = d > 0 ? d : 0
+        }
+
+        let minLag = max(1, Int(framesPerSec * 60.0 / 160.0)) // 160 BPM
+        let maxLag = min(flux.count / 2, Int(framesPerSec * 60.0 / 80.0)) // 80 BPM
+        guard minLag < maxLag else { return 124.0 }
+
+        var bestLag = minLag
+        var bestScore: Float = 0
+        let sampleLimit = min(flux.count, 1500)
+
+        for lag in minLag...maxLag {
+            var sum: Float = 0
+            let upper = sampleLimit - lag
+            guard upper > 0 else { continue }
+            for i in 0..<upper {
+                sum += flux[i] * flux[i + lag]
+            }
+            if sum > bestScore {
+                bestScore = sum
+                bestLag = lag
+            }
+        }
+
+        let rawBPM = (60.0 * framesPerSec) / Double(bestLag)
+        if rawBPM.isFinite && rawBPM >= 75 && rawBPM <= 165 {
+            return round(rawBPM)
+        }
+        return 124.0
     }
 }

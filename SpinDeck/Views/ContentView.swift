@@ -9,6 +9,14 @@ struct ContentView: View {
     @State private var isFileImporterPresented = false
     @State private var importError: String?
 
+    private var supportedAudioTypes: [UTType] {
+        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .movie, .mpeg4Movie]
+        if let flac = UTType("org.xiph.flac") {
+            types.append(flac)
+        }
+        return types
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -88,7 +96,7 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,
-            allowedContentTypes: [.audio],
+            allowedContentTypes: supportedAudioTypes,
             allowsMultipleSelection: false
         ) { result in
             handleFileImport(result)
@@ -105,18 +113,22 @@ struct ContentView: View {
 
     private func openImporter(for deck: DeckID) {
         importingForDeck = deck
-        isFileImporterPresented = true
+        DispatchQueue.main.async {
+            isFileImporterPresented = true
+        }
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             guard let url = urls.first, let targetDeck = importingForDeck else { return }
-            do {
-                let deck = targetDeck == .a ? engine.deckA : engine.deckB
-                try deck.loadFile(url: url)
-            } catch {
-                importError = error.localizedDescription
+            let deck = targetDeck == .a ? engine.deckA : engine.deckB
+            Task { @MainActor in
+                do {
+                    try await deck.loadFile(url: url)
+                } catch {
+                    importError = error.localizedDescription
+                }
             }
         case .failure(let error):
             importError = error.localizedDescription

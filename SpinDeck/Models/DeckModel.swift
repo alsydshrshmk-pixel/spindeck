@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 
@@ -11,6 +12,57 @@ enum DeckID: String, CaseIterable, Identifiable {
         switch self {
         case .a: return Color(red: 0.0, green: 0.82, blue: 1.0) // Cyan
         case .b: return Color(red: 1.0, green: 0.32, blue: 0.45) // Coral/Magenta
+        }
+    }
+}
+
+enum ReverbPresetOption: String, CaseIterable, Identifiable {
+    case room = "Room"
+    case plate = "Plate"
+    case chamber = "Chamber"
+    case hall = "Hall"
+    case cathedral = "Cathedral"
+    case arena = "Arena"
+
+    var id: String { rawValue }
+
+    var avPreset: AVAudioUnitReverbPreset {
+        switch self {
+        case .room: return .mediumRoom
+        case .plate: return .plate
+        case .chamber: return .largeChamber
+        case .hall: return .largeHall2
+        case .cathedral: return .cathedral
+        case .arena: return .largeRoom2
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .room: return "square.split.bottomrightquarter"
+        case .plate: return "rectangle.fill"
+        case .chamber: return "cube.transparent"
+        case .hall: return "music.note.house.fill"
+        case .cathedral: return "sparkles"
+        case .arena: return "waveform.path.ecg"
+        }
+    }
+}
+
+enum EchoBeatDivision: String, CaseIterable, Identifiable {
+    case quarter = "1/4"
+    case half = "1/2"
+    case dotted = "3/4"
+    case one = "1B"
+
+    var id: String { rawValue }
+
+    var beats: Double {
+        switch self {
+        case .quarter: return 0.25
+        case .half: return 0.5
+        case .dotted: return 0.75
+        case .one: return 1.0
         }
     }
 }

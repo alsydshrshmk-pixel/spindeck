@@ -22,11 +22,14 @@ final class DJEngine: ObservableObject {
     private let mainMixer = AVAudioMixerNode()
     private var displayTimer: Timer?
     private var lastTickDate = Date()
+    private var observers: [NSObjectProtocol] = []
 
     init() {
+        cleanupOldCacheFiles()
         setupAudioSession()
         setupEngineGraph()
         wireDeckCallbacks()
+        setupObservers()
 
         // Load two distinct built-in grooves so user can mix immediately
         deckA.loadDemoTrack(.houseGroove)
@@ -39,8 +42,9 @@ final class DJEngine: ObservableObject {
         #if os(iOS)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
+            audioErrorMessage = nil
         } catch {
             audioErrorMessage = "Audio session error: \(error.localizedDescription)"
         }
@@ -58,16 +62,78 @@ final class DJEngine: ObservableObject {
         mainMixer.outputVolume = masterVolume
         updateMixVolumes()
 
-        do {
-            try engine.start()
-        } catch {
-            audioErrorMessage = "Failed to start audio engine: \(error.localizedDescription)"
+        ensureEngineRunning()
+    }
+
+    func ensureEngineRunning() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(true)
+        #endif
+
+        if !engine.isRunning {
+            do {
+                engine.prepare()
+                try engine.start()
+                audioErrorMessage = nil
+            } catch {
+                audioErrorMessage = "Audio engine error: \(error.localizedDescription)"
+            }
         }
     }
 
     private func wireDeckCallbacks() {
         deckA.onVolumeNeedsUpdate = { [weak self] in self?.updateMixVolumes() }
         deckB.onVolumeNeedsUpdate = { [weak self] in self?.updateMixVolumes() }
+        deckA.onBeforePlay = { [weak self] in self?.ensureEngineRunning() }
+        deckB.onBeforePlay = { [weak self] in self?.ensureEngineRunning() }
+    }
+
+    private func setupObservers() {
+        let nc = NotificationCenter.default
+
+        let configObserver = nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.ensureEngineRunning()
+            }
+        }
+        observers.append(configObserver)
+
+        #if os(iOS)
+        let interruptionObserver = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let userInfo = notification.userInfo,
+                  let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if type == .ended {
+                    self.ensureEngineRunning()
+                }
+            }
+        }
+        observers.append(interruptionObserver)
+
+        let routeObserver = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.ensureEngineRunning()
+            }
+        }
+        observers.append(routeObserver)
+        #endif
     }
 
     private func updateMixVolumes() {
@@ -100,6 +166,24 @@ final class DJEngine: ObservableObject {
                 self.lastTickDate = now
                 self.deckA.tick(deltaTime: dt)
                 self.deckB.tick(deltaTime: dt)
+            }
+        }
+    }
+
+    private func cleanupOldCacheFiles() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("SpinDeckImports", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: []
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for item in items {
+            if let values = try? item.resourceValues(forKeys: [.creationDateKey]),
+               let date = values.creationDate,
+               date < cutoff {
+                try? FileManager.default.removeItem(at: item)
             }
         }
     }
