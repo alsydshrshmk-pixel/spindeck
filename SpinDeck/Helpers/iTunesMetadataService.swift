@@ -83,46 +83,118 @@ enum iTunesMetadataService {
         return (title: text.isEmpty ? rawTitle : text, artist: nil)
     }
 
-    /// Searches public iTunes catalog by song name/artist so users can pick the EXACT track before downloading.
+    /// Smart catalog search: queries typo-tolerant Deezer AND iTunes (EG + US) concurrently,
+    /// deduplicates results, and ranks them using SmartSongSearch fuzzy + phonetic scoring.
     static func searchTracks(query: String) async -> [SongSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
+        async let deezerHits = searchDeezerTracks(query: trimmed)
+        async let iTunesEG = fetchRawResults(term: trimmed, country: "EG", limit: 12)
+        async let iTunesUS = fetchRawResults(term: trimmed, country: "US", limit: 8)
+        let (dz, eg, us) = await (deezerHits, iTunesEG, iTunesUS)
+
         var collected: [SongSearchResult] = []
-        var seenIDs = Set<String>()
+        var seenKeys = Set<String>()
 
-        for country in ["EG", "US"] {
-            let hits = await fetchRawResults(term: trimmed, country: country, limit: 12)
-            for item in hits {
-                guard let title = item.trackName?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
-                      let artist = item.artistName?.trimmingCharacters(in: .whitespacesAndNewlines), !artist.isEmpty else {
-                    continue
-                }
-                let uniqueID = item.trackId.map(String.init) ?? "\(artist.lowercased())|\(title.lowercased())"
-                guard !seenIDs.contains(uniqueID) else { continue }
-                seenIDs.insert(uniqueID)
-
-                let url100 = item.artworkUrl100.flatMap { URL(string: $0) }
-                let url600 = item.artworkUrl100
-                    .map { $0.replacingOccurrences(of: "100x100bb", with: "600x600bb") }
-                    .flatMap { URL(string: $0) }
-
-                collected.append(
-                    SongSearchResult(
-                        id: uniqueID,
-                        title: title,
-                        artist: artist,
-                        album: item.collectionName,
-                        artworkURL600: url600 ?? url100,
-                        artworkURL100: url100,
-                        durationSeconds: item.trackTimeMillis.map { max(1, $0 / 1000) }
-                    )
-                )
-            }
-            if collected.count >= 10 { break }
+        func addIfNew(_ item: SongSearchResult) {
+            let dedupKey = "\(SmartSongSearch.normalize(item.artist))|\(SmartSongSearch.normalize(item.title))"
+            guard !dedupKey.isEmpty, !seenKeys.contains(dedupKey) else { return }
+            seenKeys.insert(dedupKey)
+            collected.append(item)
         }
 
-        return Array(collected.prefix(15))
+        // Prefer iTunes 600x600 artwork entries, enriched with typo-tolerant Deezer hits
+        for item in eg + us {
+            guard let title = item.trackName?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                  let artist = item.artistName?.trimmingCharacters(in: .whitespacesAndNewlines), !artist.isEmpty else {
+                continue
+            }
+            let uniqueID = item.trackId.map(String.init) ?? "\(artist.lowercased())|\(title.lowercased())"
+            let url100 = item.artworkUrl100.flatMap { URL(string: $0) }
+            let url600 = item.artworkUrl100
+                .map { $0.replacingOccurrences(of: "100x100bb", with: "600x600bb") }
+                .flatMap { URL(string: $0) }
+            addIfNew(
+                SongSearchResult(
+                    id: "it_\(uniqueID)",
+                    title: title,
+                    artist: artist,
+                    album: item.collectionName,
+                    artworkURL600: url600 ?? url100,
+                    artworkURL100: url100,
+                    durationSeconds: item.trackTimeMillis.map { max(1, $0 / 1000) }
+                )
+            )
+        }
+
+        for dzItem in dz {
+            addIfNew(dzItem)
+        }
+
+        // Smart fuzzy + phonetic ranking so typos still bubble the exact song to #1
+        let ranked = collected.sorted { a, b in
+            let sa = SmartSongSearch.fuzzyScore(query: trimmed, title: a.title, artist: a.artist)
+            let sb = SmartSongSearch.fuzzyScore(query: trimmed, title: b.title, artist: b.artist)
+            if abs(sa - sb) > 0.04 { return sa > sb }
+            return (a.artworkURL600 != nil) && (b.artworkURL600 == nil)
+        }
+
+        return Array(ranked.prefix(15))
+    }
+
+    static func searchDeezerTracks(query: String) async -> [SongSearchResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var comps = URLComponents(string: "https://api.deezer.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "limit", value: "12")
+        ]
+        guard let url = comps?.url else { return [] }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+
+        struct DZResp: Decodable {
+            struct DZTrack: Decodable {
+                struct DZArtist: Decodable { let name: String? }
+                struct DZAlbum: Decodable { let title: String?; let cover_big: String?; let cover_xl: String?; let cover_medium: String? }
+                let id: Int?
+                let title: String?
+                let duration: Int?
+                let artist: DZArtist?
+                let album: DZAlbum?
+            }
+            let data: [DZTrack]?
+        }
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(DZResp.self, from: data),
+              let list = decoded.data else {
+            return []
+        }
+
+        return list.compactMap { tr in
+            guard let title = tr.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                  let artist = tr.artist?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !artist.isEmpty else {
+                return nil
+            }
+            let hi = (tr.album?.cover_xl ?? tr.album?.cover_big ?? tr.album?.cover_medium).flatMap { URL(string: $0) }
+            let med = (tr.album?.cover_medium ?? tr.album?.cover_big).flatMap { URL(string: $0) }
+            return SongSearchResult(
+                id: "dz_\(tr.id ?? title.hashValue)",
+                title: title,
+                artist: artist,
+                album: tr.album?.title,
+                artworkURL600: hi,
+                artworkURL100: med ?? hi,
+                durationSeconds: tr.duration
+            )
+        }
     }
 
     /// Searches iTunes Search API (EG then US) with strict + cross-script-safe matching,

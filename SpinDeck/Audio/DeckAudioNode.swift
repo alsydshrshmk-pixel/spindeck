@@ -614,6 +614,22 @@ final class DeckController: ObservableObject, Identifiable {
         }
     }
 
+    /// Returns file URLs currently mapped by this deck so cache cleanup never breaks live playback.
+    func activeProtectedCacheURLs() -> [URL] {
+        var urls = cachedFilesToDelete
+        if isAIStemsReady && !currentTrackCacheKey.isEmpty {
+            if let v = try? NeuralStemSeparator.shared.cacheURLs(for: currentTrackCacheKey, model: .vocFT, denoise: useStemDenoise) {
+                urls.append(v.vocalsLeftURL)
+                urls.append(v.vocalsRightURL)
+            }
+            if let i = try? NeuralStemSeparator.shared.cacheURLs(for: currentTrackCacheKey, model: .instHQ, denoise: useStemDenoise) {
+                urls.append(i.instLeftURL)
+                urls.append(i.instRightURL)
+            }
+        }
+        return urls
+    }
+
     /// Runs BOTH optimal models automatically in one tap:
     /// - Vocals stem  <- UVR-MDX-NET-Voc_FT (cleanest vocal isolation)
     /// - Music stem   <- UVR-MDX-NET-Inst_HQ_3 (cleanest instrumental isolation)
@@ -649,7 +665,8 @@ final class DeckController: ObservableObject, Identifiable {
                         right: rightArr,
                         cacheKey: cacheKey,
                         modelOption: .vocFT,
-                        denoise: denoise
+                        denoise: denoise,
+                        onlyPrimaryStem: true
                     ) { progress in
                         Task { @MainActor [weak self] in
                             guard let self, self.loadGeneration == thisGen else { return }
@@ -661,6 +678,12 @@ final class DeckController: ObservableObject, Identifiable {
 
                 guard let self, self.loadGeneration == thisGen else { return }
 
+                // Protect Phase 1 vocal stem files while Phase 2 saves instrumental & trims cache
+                let protectVoc: Set<String> = [
+                    vocResult.vocalsLeftURL.standardizedFileURL.path,
+                    vocResult.vocalsRightURL.standardizedFileURL.path
+                ]
+
                 // Phase 2 (50% -> 100%): Best Music / Instrumental model (UVR-MDX-NET-Inst_HQ_3)
                 self.stemPhaseLabel = "Music (Inst HQ 3)"
                 let instResult = try await Task.detached(priority: .userInitiated) {
@@ -669,7 +692,9 @@ final class DeckController: ObservableObject, Identifiable {
                         right: rightArr,
                         cacheKey: cacheKey,
                         modelOption: .instHQ,
-                        denoise: denoise
+                        denoise: denoise,
+                        onlyPrimaryStem: true,
+                        protectedPaths: protectVoc
                     ) { progress in
                         Task { @MainActor [weak self] in
                             guard let self, self.loadGeneration == thisGen else { return }
@@ -1274,8 +1299,7 @@ final class DeckController: ObservableObject, Identifiable {
     // MARK: - Background File Copy & Multi-Format Planar Decoder
 
     nonisolated private static func cacheDirectory() throws -> URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("SpinDeckImports", isDirectory: true)
+        let dir = CacheManager.importsDirectory
         if !FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -1386,6 +1410,10 @@ final class DeckController: ObservableObject, Identifiable {
         var writeError: Error?
 
         while let sampleBuffer = output.copyNextSampleBuffer() {
+            if Task.isCancelled {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             autoreleasepool {
                 var blockBuffer: CMBlockBuffer?
                 var audioBufferList = AudioBufferList()

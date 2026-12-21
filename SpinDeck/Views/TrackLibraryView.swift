@@ -19,6 +19,7 @@ struct TrackLibraryView: View {
     let onPickFromFiles: () -> Void
     let onPickFromMusicApp: () -> Void
     var onOpenDownloader: (() -> Void)? = nil
+    var onClearCaches: (() -> Void)? = nil
     let onSelectTrack: (LibraryTrackItem, [LibraryTrackItem]) -> Void
     var onLoadToDeck: ((LibraryTrackItem, DeckID) -> Void)? = nil
     let onSelectDemo: (DemoTrackPreset) -> Void
@@ -32,6 +33,7 @@ struct TrackLibraryView: View {
     @State private var pendingPlaylistTrackID: String?
     @State private var newPlaylistName = ""
     @State private var showNewPlaylistAlert = false
+    @State private var cacheSizeText = CacheManager.formattedCacheSize()
 
     private var filteredAllTracks: [LibraryTrackItem] {
         filter(libraryStore.savedTracks)
@@ -42,13 +44,16 @@ struct TrackLibraryView: View {
     }
 
     private func filter(_ items: [LibraryTrackItem]) -> [LibraryTrackItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return items }
-        return items.filter {
-            $0.title.lowercased().contains(q) ||
-            $0.artist.lowercased().contains(q) ||
-            ($0.album?.lowercased().contains(q) ?? false)
+        return items.compactMap { item -> (LibraryTrackItem, Double)? in
+            let s = SmartSongSearch.fuzzyScore(query: q, title: item.title, artist: item.artist)
+            let albumBoost = item.album.map { SmartSongSearch.fuzzyScore(query: q, title: $0) } ?? 0.0
+            let best = max(s, albumBoost * 0.9)
+            return best >= 0.48 ? (item, best) : nil
         }
+        .sorted { $0.1 > $1.1 }
+        .map { $0.0 }
     }
 
     var body: some View {
@@ -99,6 +104,11 @@ struct TrackLibraryView: View {
                         if !isTabMode || segment == .all {
                             demoSection
                         }
+
+                        // Storage & Cache Manager (always visible in Library tab)
+                        if isTabMode {
+                            storageSection
+                        }
                     }
                     .scrollContentBackground(.hidden)
                     .listStyle(.insetGrouped)
@@ -111,7 +121,7 @@ struct TrackLibraryView: View {
             }
             .navigationTitle(isTabMode ? "Library" : "Load Deck \(targetDeck.rawValue)")
             .navigationBarTitleDisplayMode(isTabMode ? .large : .inline)
-            .searchable(text: $searchText, prompt: "Search songs, artists, albums")
+            .searchable(text: $searchText, prompt: "Smart search songs, artists, albums")
             .toolbar {
                 if !isTabMode {
                     ToolbarItem(placement: .cancellationAction) {
@@ -181,6 +191,7 @@ struct TrackLibraryView: View {
             }
             .onAppear {
                 libraryStore.refresh()
+                cacheSizeText = CacheManager.formattedCacheSize()
             }
         }
         .preferredColorScheme(.dark)
@@ -544,6 +555,52 @@ struct TrackLibraryView: View {
             }
         } header: {
             Text("DEMO GROOVES")
+        }
+    }
+
+    // MARK: - Storage & Cache Manager
+
+    private var storageSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                Image(systemName: "internaldrive.fill")
+                    .font(.title3)
+                    .foregroundColor(.orange)
+                    .frame(width: 28)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("App Cache")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("AI stems (350 MB max auto-cap) & temp audio buffers • \(cacheSizeText)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.gray)
+                }
+
+                Spacer()
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    onClearCaches?()
+                    cacheSizeText = CacheManager.formattedCacheSize()
+                } label: {
+                    Text("Clear")
+                        .font(.system(size: 12, weight: .bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.20))
+                        .foregroundColor(.orange)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 2)
+            .listRowBackground(Color(white: 0.115))
+        } header: {
+            Text("STORAGE")
+        } footer: {
+            Text("Clearing cache never deletes your downloaded songs or playlists in Documents/Tracks.")
+                .foregroundColor(.gray)
         }
     }
 

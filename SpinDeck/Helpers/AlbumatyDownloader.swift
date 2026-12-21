@@ -18,6 +18,8 @@ struct AlbumatySongResult: Identifiable, Equatable {
     let pageURL: URL
     var artist: String? = nil
     var artworkURL: URL? = nil
+    var durationSeconds: Int? = nil
+    var isBestMatch: Bool = false
 }
 
 struct ResolvedAudioLink {
@@ -28,26 +30,28 @@ struct ResolvedAudioLink {
     let artworkURL: URL?
 }
 
-/// Native URLSession Downloader supporting:
-/// 1) Parallel Song-Name Search across Albumaty (`search.php?q=...`) AND iTunes official catalog.
-/// 2) One-tap direct download from Albumaty song results (with automatic iTunes/Deezer/Albumaty cover art).
-/// 3) Direct Albumaty page URL or direct `.mp3`/`.m4a`/`.wav` URL fallback.
-/// 4) Phonetic + strict match scoring so wrong song names or album covers are NEVER embedded.
+/// Native URLSession Downloader with Smart Fuzzy / AI-style Search:
+/// 1) Runs typo-tolerant Deezer + iTunes search to fix misspellings, Franco-Arabic & English titles.
+/// 2) Expands queries intelligently for Albumaty (`search.php?q=...`) AND scans matching singer pages
+///    (`singer/<ID>.html`) using Levenshtein + phonetic matching so 1-2 letter typos still hit the exact song.
+/// 3) Disables URLCache on downloadSession and cleans temp files so storage never balloons.
 @MainActor
 final class AlbumatyDownloader: NSObject, ObservableObject {
     @Published var phase: DownloadPhase = .idle
     @Published var isBusy: Bool = false
 
-    // Song-Name Search State
+    // Smart Song-Name Search State
     @Published var searchResults: [SongSearchResult] = []
     @Published var albumatyResults: [AlbumatySongResult] = []
     @Published var isSearching: Bool = false
     @Published var searchStatusMessage: String?
+    @Published var didYouMeanSuggestion: String?
     @Published var selectedSearchTrack: SongSearchResult?
     @Published var activeAlbumatyID: String?
     @Published var failedNeedsDirectLink: Bool = false
 
     private var lastSearchQuery: String = ""
+    private var searchTask: Task<Void, Never>?
     private var downloadSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
     private var downloadContinuation: CheckedContinuation<URL, Error>?
@@ -60,6 +64,9 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 25
         config.timeoutIntervalForResource = 180
+        // Disable HTTP disk cache so downloaded MP3s are NEVER duplicated inside Caches/
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpAdditionalHeaders = [
             "User-Agent": Self.mobileUserAgent,
             "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"
@@ -81,12 +88,14 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
     }
 
     func clearSearchResults() {
+        searchTask?.cancel()
         searchResults = []
         albumatyResults = []
         searchStatusMessage = nil
+        didYouMeanSuggestion = nil
     }
 
-    // MARK: - Parallel Song-Name Search (Albumaty + iTunes Official Catalog)
+    // MARK: - Smart Fuzzy Search Pipeline (Deezer + iTunes + Albumaty Expanded + Singer Pages)
 
     func searchSongs(query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -95,33 +104,85 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             return
         }
 
+        // Cancel any previous in-flight search so stale results never overwrite newer input
+        searchTask?.cancel()
         lastSearchQuery = trimmed
         isSearching = true
         searchStatusMessage = nil
+        didYouMeanSuggestion = nil
         failedNeedsDirectLink = false
 
-        Task { [weak self] in
-            async let iTunesHits = iTunesMetadataService.searchTracks(query: trimmed)
-            async let albumatyHits = Self.searchAlbumatyPages(query: trimmed)
-            let (official, direct) = await (iTunesHits, albumatyHits)
-
-            guard let self else { return }
-            self.isSearching = false
+        searchTask = Task { [weak self] in
+            // 1. Query typo-tolerant Deezer + iTunes first (instant spell-correction & artist discovery!)
+            let official = await iTunesMetadataService.searchTracks(query: trimmed)
+            guard !Task.isCancelled, let self, self.lastSearchQuery == trimmed else { return }
             self.searchResults = official
-            self.albumatyResults = direct
 
-            if official.isEmpty && direct.isEmpty {
-                self.searchStatusMessage = "No matches found. Try typing the Arabic song title (e.g. تملي معاك) or use Direct Link."
-            } else if direct.isEmpty && !official.isEmpty {
-                self.searchStatusMessage = "Tip: Albumaty indexes Arabic song titles. If a download isn't found, search the song name in Arabic (e.g. تملي معاك)."
+            // Compute smart "Did you mean?" suggestion when catalog corrected a typo
+            if let top = official.first {
+                let normUser = SmartSongSearch.normalize(trimmed)
+                let normTopTitle = SmartSongSearch.normalize(SmartSongSearch.stripParentheticals(top.title))
+                let sim = SmartSongSearch.fuzzyScore(query: trimmed, title: top.title, artist: top.artist)
+                if !normUser.isEmpty && !normTopTitle.isEmpty && normUser != normTopTitle && !normTopTitle.contains(normUser) && sim >= 0.45 {
+                    self.didYouMeanSuggestion = "\(SmartSongSearch.stripParentheticals(top.title)) — \(top.artist)"
+                }
             }
 
-            // Enrich Albumaty results in parallel with real singer name & cover art
-            if !direct.isEmpty {
-                let enriched = await Self.enrichAlbumatyResults(direct)
-                if self.lastSearchQuery == trimmed {
-                    self.albumatyResults = enriched
-                }
+            // 2. Build smart expanded queries for Albumaty's literal search.php
+            let expandedQueries = SmartSongSearch.buildAlbumatyQueries(rawQuery: trimmed, catalogHits: official)
+
+            // 3. Detect Arabic singer name (from user query OR top Deezer/iTunes artist!)
+            let split = SmartSongSearch.splitArtistAndSong(from: trimmed)
+            let detectedArabicArtist = split.arabicArtist
+                ?? official.first.flatMap { SmartSongSearch.arabicArtistName(for: $0.artist) }
+
+            let songPartForRank = !split.songPart.isEmpty
+                ? split.songPart
+                : (official.first.map { SmartSongSearch.stripParentheticals($0.title) } ?? trimmed)
+
+            async let searchHitsTask = Self.searchAlbumatyMulti(queries: expandedQueries)
+            async let singerHitsTask: [AlbumatySongResult] = {
+                guard let artistAr = detectedArabicArtist else { return [] }
+                return await Self.searchAlbumatyViaSingerPage(
+                    arabicArtist: artistAr,
+                    songQuery: songPartForRank,
+                    rawQuery: trimmed,
+                    catalogTitles: official.prefix(3).map { $0.title }
+                )
+            }()
+
+            let (directHits, singerHits) = await (searchHitsTask, singerHitsTask)
+            guard !Task.isCancelled, self.lastSearchQuery == trimmed else { return }
+
+            // Merge & deduplicate Albumaty results, then fuzzy-rank them all!
+            var merged: [AlbumatySongResult] = []
+            var seenIDs = Set<String>()
+            for item in singerHits + directHits where !seenIDs.contains(item.id) {
+                seenIDs.insert(item.id)
+                merged.append(item)
+            }
+
+            let ranked = Self.rankAlbumatyResults(
+                merged,
+                rawQuery: trimmed,
+                songPart: songPartForRank,
+                catalogHits: official
+            )
+
+            self.isSearching = false
+            self.albumatyResults = ranked
+
+            if official.isEmpty && ranked.isEmpty {
+                self.searchStatusMessage = "No matches found. Try typing the artist name or fewer words."
+            } else if ranked.isEmpty && !official.isEmpty {
+                self.searchStatusMessage = "Smart suggestion ready below — tap a song or search its Arabic title."
+            }
+
+            // Enrich top Albumaty rows that don't yet have artist/cover art
+            if !ranked.isEmpty {
+                let enriched = await Self.enrichAlbumatyResults(ranked)
+                guard !Task.isCancelled, self.lastSearchQuery == trimmed else { return }
+                self.albumatyResults = enriched
             }
         }
     }
@@ -162,7 +223,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Download from an Official iTunes Result (uses Arabic rawQuery too!)
+    // MARK: - Download from an Official Catalog Result (Uses Smart Fuzzy + Singer Page Lookup!)
 
     func startDownload(
         for track: SongSearchResult,
@@ -353,37 +414,149 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         self.phase = .completed(message: tagMessage, fileURL: finalURL)
     }
 
-    // MARK: - Albumaty Real Search Endpoint (`https://www.albumaty.com/search.php?q=...`)
+    // MARK: - Albumaty Smart Multi-Query & Singer-Page Fuzzy Search
+
+    private static func searchAlbumatyMulti(queries: [String]) async -> [AlbumatySongResult] {
+        guard !queries.isEmpty else { return [] }
+        return await withTaskGroup(of: [AlbumatySongResult].self) { group in
+            for q in queries.prefix(5) {
+                group.addTask {
+                    await Self.searchAlbumatyPages(query: q)
+                }
+            }
+            var merged: [AlbumatySongResult] = []
+            var seen = Set<String>()
+            for await batch in group {
+                for item in batch where !seen.contains(item.id) {
+                    seen.insert(item.id)
+                    merged.append(item)
+                }
+            }
+            return merged
+        }
+    }
+
+    /// Searches Albumaty for the Arabic singer's page (`singer/<ID>.html`) and fuzzy-matches
+    /// all of that artist's songs (with duration!) so typos & Franco-Arabic still find the exact MP3.
+    private static func searchAlbumatyViaSingerPage(
+        arabicArtist: String,
+        songQuery: String,
+        rawQuery: String,
+        catalogTitles: [String]
+    ) async -> [AlbumatySongResult] {
+        guard let searchHTML = await fetchHTML(url: makeAlbumatySearchURL(query: arabicArtist), timeout: 12) else {
+            return []
+        }
+
+        let singerPattern = "<a[^>]+href=[\"'](https?://(?:www\\.)?albumaty\\.com/singer/([0-9]+)\\.html)[\"'][^>]*>(.*?)</a>"
+        guard let regex = try? NSRegularExpression(pattern: singerPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return []
+        }
+
+        let normTarget = SmartSongSearch.normalize(arabicArtist)
+        var bestSingerURL: URL?
+        var bestSingerScore: Double = 0.0
+        let range = NSRange(searchHTML.startIndex..., in: searchHTML)
+
+        for match in regex.matches(in: searchHTML, options: [], range: range) {
+            guard match.numberOfRanges >= 4,
+                  let urlRange = Range(match.range(at: 1), in: searchHTML),
+                  let nameRange = Range(match.range(at: 3), in: searchHTML) else { continue }
+            let name = String(searchHTML[nameRange])
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Skip generic category links that share /singer/ URL pattern
+            if name.contains("حزين") || name.contains("مهرجان") || name.contains("أغاني") || name.contains("اغاني") {
+                continue
+            }
+            let s = SmartSongSearch.levenshteinSimilarity(normTarget, SmartSongSearch.normalize(name))
+            if s > bestSingerScore, let u = URL(string: String(searchHTML[urlRange])) {
+                bestSingerScore = s
+                bestSingerURL = u
+            }
+        }
+
+        guard bestSingerScore >= 0.72, let singerURL = bestSingerURL,
+              let pageHTML = await fetchHTML(url: singerURL, timeout: 14) else {
+            return []
+        }
+
+        // Parse song links on singer page (supports multiline <a> tags and extracts duration `الوقت : MM:SS`)
+        let blockPattern = "<a[^>]+href=[\"'](https?://(?:www\\.)?albumaty\\.com/song/([0-9]+)\\.html)[\"'][^>]*>(.*?)</a>(?:[\\s\\S]{0,220}?الوقت\\s*:\\s*([0-9]{1,2}:[0-9]{2}))?"
+        guard let songRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return []
+        }
+
+        let targetCandidates = ([songQuery, rawQuery] + catalogTitles)
+            .map { SmartSongSearch.stripParentheticals($0) }
+            .filter { !$0.isEmpty }
+
+        var scored: [(item: AlbumatySongResult, score: Double)] = []
+        var seen = Set<String>()
+        let pRange = NSRange(pageHTML.startIndex..., in: pageHTML)
+
+        for match in songRegex.matches(in: pageHTML, options: [], range: pRange) {
+            guard match.numberOfRanges >= 4,
+                  let urlRange = Range(match.range(at: 1), in: pageHTML),
+                  let idRange = Range(match.range(at: 2), in: pageHTML),
+                  let titleRange = Range(match.range(at: 3), in: pageHTML),
+                  let songURL = URL(string: String(pageHTML[urlRange])) else { continue }
+
+            let id = String(pageHTML[idRange])
+            guard !seen.contains(id) else { continue }
+            seen.insert(id)
+
+            let cleanTitle = String(pageHTML[titleRange])
+                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&#039;", with: "'")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTitle.isEmpty else { continue }
+
+            var durSec: Int?
+            if match.numberOfRanges >= 5, match.range(at: 4).location != NSNotFound,
+               let dRange = Range(match.range(at: 4), in: pageHTML) {
+                let parts = String(pageHTML[dRange]).split(separator: ":").compactMap { Int($0) }
+                if parts.count == 2 { durSec = parts[0] * 60 + parts[1] }
+            }
+
+            var bestScore = 0.0
+            for q in targetCandidates {
+                let s = SmartSongSearch.fuzzyScore(query: q, title: cleanTitle, artist: arabicArtist)
+                if s > bestScore { bestScore = s }
+            }
+
+            if bestScore >= 0.56 {
+                scored.append((
+                    AlbumatySongResult(
+                        id: id,
+                        title: cleanTitle,
+                        pageURL: songURL,
+                        artist: arabicArtist,
+                        artworkURL: nil,
+                        durationSeconds: durSec
+                    ),
+                    bestScore
+                ))
+            }
+        }
+
+        return scored
+            .sorted { $0.score > $1.score }
+            .prefix(8)
+            .map { $0.item }
+    }
 
     static func searchAlbumatyPages(query: String) async -> [AlbumatySongResult] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-
-        var comps = URLComponents(string: "https://www.albumaty.com/search.php")
-        comps?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
-        guard let searchURL = comps?.url else { return [] }
-
-        var request = URLRequest(url: searchURL)
-        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        request.setValue("ar,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        request.timeoutInterval = 15
-
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200,
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+        guard let url = makeAlbumatySearchURL(query: query),
+              let html = await fetchHTML(url: url, timeout: 14) else {
             return []
         }
 
-        let lowerHTML = html.lowercased()
-        if lowerHTML.contains("cf-challenge") || lowerHTML.contains("verify you are human") || lowerHTML.contains("captcha-delivery") {
-            return []
-        }
-
-        // Exact Albumaty search result format: <a href="https://www.albumaty.com/song/<ID>.html">Title</a>
-        let pattern = "<a[^>]+href=[\"'](https?://(?:www\\.)?albumaty\\.com/song/([0-9]+)\\.html)[\"'][^>]*>([^<]+)</a>"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        let pattern = "<a[^>]+href=[\"'](https?://(?:www\\.)?albumaty\\.com/song/([0-9]+)\\.html)[\"'][^>]*>(.*?)</a>"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
             return []
         }
 
@@ -404,9 +577,11 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             seenIDs.insert(id)
 
             let rawTitle = String(html[titleRange])
+                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
                 .replacingOccurrences(of: "&amp;", with: "&")
                 .replacingOccurrences(of: "&#039;", with: "'")
                 .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
             guard !rawTitle.isEmpty else { continue }
@@ -416,95 +591,158 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         return Array(results.prefix(15))
     }
 
-    private static func searchAlbumatyForTrack(_ track: SongSearchResult, rawQuery: String?) async throws -> ResolvedAudioLink {
-        // Build prioritized search terms:
-        // Albumaty's search.php matches song titles in Arabic separately (NOT "artist + title" combined!).
-        var queries: [String] = []
-        if let raw = rawQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            queries.append(raw)
-        }
-        if !track.title.isEmpty && !queries.contains(track.title) {
-            queries.append(track.title)
-        }
-        if let album = track.album?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !album.isEmpty,
-           album.lowercased() != track.title.lowercased(),
-           !album.lowercased().contains("single"),
-           !queries.contains(album) {
-            queries.append(album)
+    private static func rankAlbumatyResults(
+        _ items: [AlbumatySongResult],
+        rawQuery: String,
+        songPart: String,
+        catalogHits: [SongSearchResult]
+    ) -> [AlbumatySongResult] {
+        guard !items.isEmpty else { return [] }
+        let refQueries = [rawQuery, songPart] + catalogHits.prefix(3).map { SmartSongSearch.stripParentheticals($0.title) }
+
+        var scored = items.map { item -> (AlbumatySongResult, Double) in
+            var best = 0.0
+            for q in refQueries where !q.isEmpty {
+                let s = SmartSongSearch.fuzzyScore(query: q, title: item.title, artist: item.artist)
+                if s > best { best = s }
+            }
+            // Prefer cleaner/shorter exact song titles over remixes/covers when tied
+            let lower = item.title.lowercased()
+            if lower.contains("cover") || lower.contains("حفل") || lower.contains("جلسات") || lower.contains("ريمكس") {
+                best -= 0.14
+            }
+            // Slight boost when duration aligns with top official track
+            if let itemDur = item.durationSeconds, let topDur = catalogHits.first?.durationSeconds {
+                if abs(itemDur - topDur) <= 8 { best += 0.10 }
+            }
+            return (item, best)
         }
 
-        // Collect unique candidate pages across queries
+        scored.sort {
+            if abs($0.1 - $1.1) > 0.03 { return $0.1 > $1.1 }
+            return $0.0.title.count < $1.0.title.count
+        }
+
+        return Array(scored.prefix(14).enumerated().map { idx, pair in
+            var item = pair.0
+            item.isBestMatch = (idx == 0 && pair.1 >= 0.68)
+            return item
+        })
+    }
+
+    private static func makeAlbumatySearchURL(query: String) -> URL? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var comps = URLComponents(string: "https://www.albumaty.com/search.php")
+        comps?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        return comps?.url
+    }
+
+    private static func fetchHTML(url: URL?, timeout: TimeInterval) async -> String? {
+        guard let url else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("ar,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return nil
+        }
+
+        let lower = html.lowercased()
+        if lower.contains("cf-challenge") || lower.contains("verify you are human") || lower.contains("captcha-delivery") {
+            return nil
+        }
+        return html
+    }
+
+    private static func searchAlbumatyForTrack(_ track: SongSearchResult, rawQuery: String?) async throws -> ResolvedAudioLink {
+        let baseQuery = (rawQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? rawQuery!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : track.title
+
+        let expandedQueries = SmartSongSearch.buildAlbumatyQueries(rawQuery: baseQuery, catalogHits: [track])
+        let artistAr = SmartSongSearch.arabicArtistName(for: track.artist)
+            ?? SmartSongSearch.splitArtistAndSong(from: baseQuery).arabicArtist
+
+        async let searchBatch = searchAlbumatyMulti(queries: expandedQueries)
+        async let singerBatch: [AlbumatySongResult] = {
+            guard let artistAr else { return [] }
+            return await searchAlbumatyViaSingerPage(
+                arabicArtist: artistAr,
+                songQuery: track.title,
+                rawQuery: baseQuery,
+                catalogTitles: [track.title]
+            )
+        }()
+
+        let (directHits, singerHits) = await (searchBatch, singerBatch)
         var candidates: [AlbumatySongResult] = []
         var seen = Set<String>()
-        for q in queries {
-            let hits = await searchAlbumatyPages(query: q)
-            for hit in hits where !seen.contains(hit.id) {
-                seen.insert(hit.id)
-                candidates.append(hit)
-            }
-            if !candidates.isEmpty && containsArabic(q) {
-                break
-            }
+        for hit in singerHits + directHits where !seen.contains(hit.id) {
+            seen.insert(hit.id)
+            candidates.append(hit)
         }
 
         guard !candidates.isEmpty else {
-            let tip = containsArabic(rawQuery ?? "")
-                ? "Try searching with just the song title in the Search box above, or tap \"Use Direct Link\"."
-                : "Albumaty indexes songs in Arabic. Search the song title in Arabic (e.g. تملي معاك) or tap \"Use Direct Link\"."
             throw NSError(
                 domain: "SpinDeckDL",
                 code: -404,
-                userInfo: [NSLocalizedDescriptionKey: "Couldn't find \"\(track.artist) – \(track.title)\" on Albumaty. \(tip)"]
+                userInfo: [NSLocalizedDescriptionKey: "Couldn't find \"\(track.artist) – \(track.title)\" on Albumaty. Try searching the Arabic song title or tap \"Use Direct Link\"."]
             )
         }
 
-        // Score candidates by title overlap with rawQuery or track.title, preferring shorter exact title matches
-        let rawTokens = iTunesMetadataService.normalizedTokens(rawQuery ?? "")
-        let titleTokens = iTunesMetadataService.normalizedTokens(track.title)
-        let artistTokens = iTunesMetadataService.normalizedTokens(track.artist)
-
-        let ranked = candidates.sorted { a, b in
-            let sa = candidateTitleScore(a.title, rawTokens: rawTokens, titleTokens: titleTokens)
-            let sb = candidateTitleScore(b.title, rawTokens: rawTokens, titleTokens: titleTokens)
-            if abs(sa - sb) > 0.05 { return sa > sb }
-            return a.title.count < b.title.count
-        }
-
-        // Inspect top 8 candidate song pages concurrently and REQUIRE a verified artist match
-        // so songs sharing the same title never silently download the wrong singer!
+        let ranked = rankAlbumatyResults(candidates, rawQuery: baseQuery, songPart: track.title, catalogHits: [track])
         let topCandidates = Array(ranked.prefix(8))
-        let resolvedList: [ResolvedAudioLink] = await withTaskGroup(of: ResolvedAudioLink?.self) { group in
+
+        // Fetch top 8 song pages concurrently and REQUIRE a verified artist match
+        let resolvedList: [(cand: AlbumatySongResult, resolved: ResolvedAudioLink)] = await withTaskGroup(of: (AlbumatySongResult, ResolvedAudioLink)?.self) { group in
             for cand in topCandidates {
                 group.addTask {
-                    try? await Self.resolveAudioLink(from: cand.pageURL)
+                    guard let res = try? await Self.resolveAudioLink(from: cand.pageURL) else { return nil }
+                    return (cand, res)
                 }
             }
-            var collected: [ResolvedAudioLink] = []
+            var collected: [(AlbumatySongResult, ResolvedAudioLink)] = []
             for await item in group {
                 if let item { collected.append(item) }
             }
             return collected
         }
 
-        // Score every resolved page strictly on artist similarity + title similarity
+        let artistTokens = iTunesMetadataService.normalizedTokens(track.artist)
         var bestMatch: (resolved: ResolvedAudioLink, score: Double)?
-        for resolved in resolvedList {
+
+        for (cand, resolved) in resolvedList {
             let pageArtist = resolved.initialArtist ?? ""
             guard !pageArtist.isEmpty else { continue }
 
             let pageArtistTokens = iTunesMetadataService.normalizedTokens(pageArtist)
-            let tokenArtistSim = (!artistTokens.isEmpty && !pageArtistTokens.isEmpty)
+            let tokenSim = (!artistTokens.isEmpty && !pageArtistTokens.isEmpty)
                 ? iTunesMetadataService.tokenOverlap(artistTokens, pageArtistTokens)
                 : 0.0
-            let phoneticArtistSim = iTunesMetadataService.phoneticSimilarity(track.artist, pageArtist)
-            let artistSim = max(tokenArtistSim, phoneticArtistSim)
+            let phoneticSim = iTunesMetadataService.phoneticSimilarity(track.artist, pageArtist)
+            let aliasMatch = (artistAr != nil && SmartSongSearch.levenshteinSimilarity(
+                SmartSongSearch.normalize(artistAr!),
+                SmartSongSearch.normalize(pageArtist)
+            ) >= 0.72) ? 0.92 : 0.0
+            let artistSim = max(tokenSim, max(phoneticSim, aliasMatch))
 
-            // Reject any page belonging to a different artist
             guard artistSim >= 0.62 else { continue }
 
-            let titleSim = candidateTitleScore(resolved.initialTitle, rawTokens: rawTokens, titleTokens: titleTokens)
-            let totalScore = artistSim * 0.65 + titleSim * 0.35
+            let titleSim = max(
+                SmartSongSearch.fuzzyScore(query: track.title, title: resolved.initialTitle),
+                SmartSongSearch.fuzzyScore(query: baseQuery, title: resolved.initialTitle)
+            )
+            var totalScore = artistSim * 0.60 + titleSim * 0.40
+            if let candDur = cand.durationSeconds, let trackDur = track.durationSeconds, abs(candDur - trackDur) <= 8 {
+                totalScore += 0.12
+            }
             if bestMatch == nil || totalScore > bestMatch!.score {
                 bestMatch = (resolved, totalScore)
             }
@@ -517,7 +755,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         throw NSError(
             domain: "SpinDeckDL",
             code: -404,
-            userInfo: [NSLocalizedDescriptionKey: "Multiple songs match \"\(track.title)\", but none matched artist \"\(track.artist)\". Pick the exact singer directly from the green Albumaty list above!"]
+            userInfo: [NSLocalizedDescriptionKey: "Found songs named \"\(track.title)\", but none matched artist \"\(track.artist)\". Pick the exact singer directly from the green Albumaty list above!"]
         )
     }
 
@@ -549,18 +787,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
     }
 
     private static func fetchAlbumatyPreviewMeta(from url: URL) async -> (artist: String?, artworkURL: URL?) {
-        var request = URLRequest(url: url)
-        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        request.setValue("ar,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        request.timeoutInterval = 10
-
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200,
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-            return (nil, nil)
-        }
+        guard let html = await fetchHTML(url: url, timeout: 10) else { return (nil, nil) }
 
         let artist = extractFirstMatch(in: html, pattern: "<meta[^>]+property=[\"']og:audio:artist[\"'][^>]+content=[\"']([^\"']+)[\"']")?
             .replacingOccurrences(of: "&amp;", with: "&")
@@ -581,17 +808,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         return (artist, artworkURL)
     }
 
-    private static func candidateTitleScore(_ title: String, rawTokens: Set<String>, titleTokens: Set<String>) -> Double {
-        let tTokens = iTunesMetadataService.normalizedTokens(title)
-        let sRaw = rawTokens.isEmpty ? 0.0 : iTunesMetadataService.tokenOverlap(rawTokens, tTokens)
-        let sTitle = titleTokens.isEmpty ? 0.0 : iTunesMetadataService.tokenOverlap(titleTokens, tTokens)
-        return max(sRaw, sTitle)
-    }
-
-    private static func containsArabic(_ text: String) -> Bool {
-        text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
-    }
-
     // MARK: - Link Resolution (Direct MP3 or Albumaty Song Page HTML Parser)
 
     private static func resolveAudioLink(from url: URL) async throws -> ResolvedAudioLink {
@@ -608,6 +824,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("ar,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.timeoutInterval = 20
+        request.cachePolicy = .reloadIgnoringLocalCacheData
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -651,7 +868,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             ?? url.lastPathComponent
 
         var cleaned = iTunesMetadataService.cleanTitleAndArtist(rawTitle: rawTitle, rawArtist: metaArtist)
-        // If og:title is "تملي معاك - عمرو دياب" and og:audio:artist is "عمرو دياب", strip redundant artist suffix from title
         if let metaArtist, !metaArtist.isEmpty {
             cleaned.title = cleaned.title
                 .replacingOccurrences(of: " - \(metaArtist)", with: "")
@@ -659,7 +875,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
                 .trimmingCharacters(in: CharacterSet(charactersIn: " -–—|"))
         }
 
-        // Extract real album cover art URL (skipping generic site logos / empty placeholders)
         let rawImage = extractFirstMatch(in: html, pattern: "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']")
             ?? extractFirstMatch(in: html, pattern: "<meta[^>]+name=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']")
         var fallbackArtworkURL: URL?
@@ -678,7 +893,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         let unescapedHTML = html.replacingOccurrences(of: "\\/", with: "/")
         var candidates: [String] = []
 
-        // Prefer og:audio and <audio src> first, then general MP3 URLs
         let patterns = [
             "<meta[^>]+property=[\"']og:audio[\"'][^>]+content=[\"']([^\"']+\\.mp3(?:\\?[^\"']*)?)[\"']",
             "<audio[^>]+src=[\"']([^\"']+\\.mp3(?:\\?[^\"']*)?)[\"']",
@@ -755,6 +969,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         var request = URLRequest(url: remoteURL)
         request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
 
         phase = .downloading(progress: 0, receivedMB: 0, totalMB: 0)
 

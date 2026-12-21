@@ -88,6 +88,7 @@ final class TrackLibraryStore: ObservableObject {
         _ = Self.artworkDirectory
         loadMetadata()
         loadPrefs()
+        cleanupOrphanedArtwork()
         refresh()
     }
 
@@ -462,6 +463,18 @@ final class TrackLibraryStore: ObservableObject {
         let prefs = LibraryPreferences(favoriteKeys: Array(favoriteKeys), playlists: playlists)
         guard let data = try? JSONEncoder().encode(prefs) else { return }
         try? data.write(to: Self.prefsFileURL, options: .atomic)
+    }
+
+    /// Removes any unreferenced `art_*.jpg` cover cache files from `Documents/Artwork/`.
+    func cleanupOrphanedArtwork() {
+        let fm = FileManager.default
+        let referenced = Set(metadataMap.values.compactMap { $0.artworkFilename })
+        guard let urls = try? fm.contentsOfDirectory(at: Self.artworkDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return
+        }
+        for url in urls where !referenced.contains(url.lastPathComponent) {
+            try? fm.removeItem(at: url)
+        }
     }
 
     private static func downscaleImage(_ image: UIImage, maxSide: CGFloat) -> UIImage {

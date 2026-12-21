@@ -73,8 +73,7 @@ final class NeuralStemSeparator {
     }
 
     static func stemsDirectory() throws -> URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("SpinDeckStems", isDirectory: true)
+        let dir = CacheManager.stemsDirectory
         if !FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -94,9 +93,29 @@ final class NeuralStemSeparator {
         )
     }
 
-    func cachedStemsIfExists(cacheKey: String, model: StemModelOption, denoise: Bool) -> SeparatedStemsResult? {
+    func cachedStemsIfExists(
+        cacheKey: String,
+        model: StemModelOption,
+        denoise: Bool,
+        onlyPrimaryStem: Bool = true
+    ) -> SeparatedStemsResult? {
         guard let urls = try? cacheURLs(for: cacheKey, model: model, denoise: denoise) else { return nil }
         let fm = FileManager.default
+        if onlyPrimaryStem {
+            if model.outputsInstrumental {
+                if fm.fileExists(atPath: urls.instLeftURL.path),
+                   fm.fileExists(atPath: urls.instRightURL.path) {
+                    return urls
+                }
+            } else {
+                if fm.fileExists(atPath: urls.vocalsLeftURL.path),
+                   fm.fileExists(atPath: urls.vocalsRightURL.path) {
+                    return urls
+                }
+            }
+            return nil
+        }
+
         if fm.fileExists(atPath: urls.vocalsLeftURL.path),
            fm.fileExists(atPath: urls.vocalsRightURL.path),
            fm.fileExists(atPath: urls.instLeftURL.path),
@@ -112,10 +131,12 @@ final class NeuralStemSeparator {
         cacheKey: String,
         modelOption: StemModelOption,
         denoise: Bool,
+        onlyPrimaryStem: Bool = true,
+        protectedPaths: Set<String> = [],
         onProgress: @escaping @Sendable (Float) -> Void
     ) async throws -> SeparatedStemsResult {
         let urls = try cacheURLs(for: cacheKey, model: modelOption, denoise: denoise)
-        if let existing = cachedStemsIfExists(cacheKey: cacheKey, model: modelOption, denoise: denoise) {
+        if let existing = cachedStemsIfExists(cacheKey: cacheKey, model: modelOption, denoise: denoise, onlyPrimaryStem: onlyPrimaryStem) {
             onProgress(1.0)
             return existing
         }
@@ -243,40 +264,75 @@ final class NeuralStemSeparator {
             start += stride
         }
 
-        // Normalize weights and apply correct residual polarity per model!
-        // Voc FT:   vocals = model(mix), instrumental = mix - vocals
-        // Inst HQ3: instrumental = model(mix), vocals = mix - instrumental
-        var outVocL = [Float](repeating: 0, count: total)
-        var outVocR = [Float](repeating: 0, count: total)
-        var outInstL = [Float](repeating: 0, count: total)
-        var outInstR = [Float](repeating: 0, count: total)
-
-        if modelOption.outputsInstrumental {
-            for i in 0..<total {
-                let w = outWeight[i] > 1e-6 ? outWeight[i] : 1.0
-                let iL = max(-1.0, min(1.0, outPredL[i] / w))
-                let iR = max(-1.0, min(1.0, outPredR[i] / w))
-                outInstL[i] = iL
-                outInstR[i] = iR
-                outVocL[i] = max(-1.0, min(1.0, left[i] - iL))
-                outVocR[i] = max(-1.0, min(1.0, right[i] - iR))
+        // Save ONLY the optimal primary stem per model in Hybrid mode (cuts disk usage in HALF: ~170MB instead of ~340MB/song!)
+        if onlyPrimaryStem {
+            if modelOption.outputsInstrumental {
+                var outInstL = [Float](repeating: 0, count: total)
+                var outInstR = [Float](repeating: 0, count: total)
+                for i in 0..<total {
+                    let w = outWeight[i] > 1e-6 ? outWeight[i] : 1.0
+                    outInstL[i] = max(-1.0, min(1.0, outPredL[i] / w))
+                    outInstR[i] = max(-1.0, min(1.0, outPredR[i] / w))
+                }
+                try writeFloatArray(outInstL, to: urls.instLeftURL)
+                try writeFloatArray(outInstR, to: urls.instRightURL)
+                // Remove any legacy unused residual files if present
+                try? FileManager.default.removeItem(at: urls.vocalsLeftURL)
+                try? FileManager.default.removeItem(at: urls.vocalsRightURL)
+            } else {
+                var outVocL = [Float](repeating: 0, count: total)
+                var outVocR = [Float](repeating: 0, count: total)
+                for i in 0..<total {
+                    let w = outWeight[i] > 1e-6 ? outWeight[i] : 1.0
+                    outVocL[i] = max(-1.0, min(1.0, outPredL[i] / w))
+                    outVocR[i] = max(-1.0, min(1.0, outPredR[i] / w))
+                }
+                try writeFloatArray(outVocL, to: urls.vocalsLeftURL)
+                try writeFloatArray(outVocR, to: urls.vocalsRightURL)
+                try? FileManager.default.removeItem(at: urls.instLeftURL)
+                try? FileManager.default.removeItem(at: urls.instRightURL)
             }
         } else {
-            for i in 0..<total {
-                let w = outWeight[i] > 1e-6 ? outWeight[i] : 1.0
-                let vL = max(-1.0, min(1.0, outPredL[i] / w))
-                let vR = max(-1.0, min(1.0, outPredR[i] / w))
-                outVocL[i] = vL
-                outVocR[i] = vR
-                outInstL[i] = max(-1.0, min(1.0, left[i] - vL))
-                outInstR[i] = max(-1.0, min(1.0, right[i] - vR))
+            var outVocL = [Float](repeating: 0, count: total)
+            var outVocR = [Float](repeating: 0, count: total)
+            var outInstL = [Float](repeating: 0, count: total)
+            var outInstR = [Float](repeating: 0, count: total)
+
+            if modelOption.outputsInstrumental {
+                for i in 0..<total {
+                    let w = outWeight[i] > 1e-6 ? outWeight[i] : 1.0
+                    let iL = max(-1.0, min(1.0, outPredL[i] / w))
+                    let iR = max(-1.0, min(1.0, outPredR[i] / w))
+                    outInstL[i] = iL
+                    outInstR[i] = iR
+                    outVocL[i] = max(-1.0, min(1.0, left[i] - iL))
+                    outVocR[i] = max(-1.0, min(1.0, right[i] - iR))
+                }
+            } else {
+                for i in 0..<total {
+                    let w = outWeight[i] > 1e-6 ? outWeight[i] : 1.0
+                    let vL = max(-1.0, min(1.0, outPredL[i] / w))
+                    let vR = max(-1.0, min(1.0, outPredR[i] / w))
+                    outVocL[i] = vL
+                    outVocR[i] = vR
+                    outInstL[i] = max(-1.0, min(1.0, left[i] - vL))
+                    outInstR[i] = max(-1.0, min(1.0, right[i] - vR))
+                }
             }
+
+            try writeFloatArray(outVocL, to: urls.vocalsLeftURL)
+            try writeFloatArray(outVocR, to: urls.vocalsRightURL)
+            try writeFloatArray(outInstL, to: urls.instLeftURL)
+            try writeFloatArray(outInstR, to: urls.instRightURL)
         }
 
-        try writeFloatArray(outVocL, to: urls.vocalsLeftURL)
-        try writeFloatArray(outVocR, to: urls.vocalsRightURL)
-        try writeFloatArray(outInstL, to: urls.instLeftURL)
-        try writeFloatArray(outInstR, to: urls.instRightURL)
+        // Enforce strict 350 MB LRU disk cap so AI stems never balloon to 5 GB
+        var keep = protectedPaths
+        keep.insert(urls.vocalsLeftURL.standardizedFileURL.path)
+        keep.insert(urls.vocalsRightURL.standardizedFileURL.path)
+        keep.insert(urls.instLeftURL.standardizedFileURL.path)
+        keep.insert(urls.instRightURL.standardizedFileURL.path)
+        CacheManager.enforceStemCacheLimit(maxBytes: CacheManager.maxStemCacheBytes, protectedPaths: keep)
 
         onProgress(1.0)
         return urls

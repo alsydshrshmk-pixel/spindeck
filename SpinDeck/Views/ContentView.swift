@@ -71,6 +71,11 @@ struct ContentView: View {
                         onPickFromFiles: { pickFromFiles(for: .a, switchToPlayer: false) },
                         onPickFromMusicApp: { pickFromMusicApp(for: .a) },
                         onOpenDownloader: { showDownloader = true },
+                        onClearCaches: {
+                            engine.clearAllCaches()
+                            libraryStore.cleanupOrphanedArtwork()
+                            showToast("Caches cleared safely")
+                        },
                         onSelectTrack: { item, list in
                             engine.playFromLibrary(item, in: list)
                             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {

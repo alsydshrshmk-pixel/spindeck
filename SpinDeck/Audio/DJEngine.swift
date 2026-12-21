@@ -500,21 +500,19 @@ final class DJEngine: ObservableObject {
         }
     }
 
-    private func cleanupOldCacheFiles() {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("SpinDeckImports", isDirectory: true)
-        guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.creationDateKey],
-            options: []
-        ) else { return }
-        let cutoff = Date().addingTimeInterval(-3600)
-        for item in items {
-            if let values = try? item.resourceValues(forKeys: [.creationDateKey]),
-               let date = values.creationDate,
-               date < cutoff {
-                try? FileManager.default.removeItem(at: item)
-            }
+    func activeProtectedCachePaths() -> Set<String> {
+        var paths = Set<String>()
+        for url in deckA.activeProtectedCacheURLs() + deckB.activeProtectedCacheURLs() {
+            paths.insert(url.standardizedFileURL.path)
         }
+        return paths
+    }
+
+    func clearAllCaches() {
+        CacheManager.clearAllCaches(protectedPaths: activeProtectedCachePaths())
+    }
+
+    private func cleanupOldCacheFiles() {
+        CacheManager.performLaunchCleanup()
     }
 }

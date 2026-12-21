@@ -146,6 +146,33 @@ struct DownloaderView: View {
             .cornerRadius(16)
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
 
+            if let suggestion = downloader.didYouMeanSuggestion {
+                Button {
+                    let cleanTitle = suggestion.components(separatedBy: " — ").first ?? suggestion
+                    searchQuery = cleanTitle
+                    triggerSearch()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(.purple)
+                        Text("Did you mean:")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.70))
+                        Text(suggestion)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(.cyan)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.purple.opacity(0.14))
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.35), lineWidth: 0.8))
+                }
+            }
+
             if let msg = downloader.searchStatusMessage {
                 Text(msg)
                     .font(.system(size: 11.5))
@@ -154,10 +181,10 @@ struct DownloaderView: View {
                     .padding(.horizontal, 8)
             }
 
-            // Section 1: Guaranteed direct Albumaty MP3 downloads
+            // Section 1: Smart-ranked direct Albumaty MP3 downloads
             if !downloader.albumatyResults.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("DIRECT MP3 — ALBUMATY (\(downloader.albumatyResults.count))")
+                    Text("DIRECT MP3 — SMART MATCH (\(downloader.albumatyResults.count))")
                         .font(.system(size: 10, weight: .black, design: .monospaced))
                         .foregroundColor(.green.opacity(0.92))
                         .padding(.horizontal, 4)
@@ -168,7 +195,7 @@ struct DownloaderView: View {
                 }
             }
 
-            // Section 2: Official iTunes catalog matches (auto-fetches Albumaty MP3 using Arabic rawQuery too!)
+            // Section 2: Official catalog matches (Deezer + iTunes typo-tolerant!)
             if !downloader.searchResults.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("OFFICIAL CATALOG — WITH COVER (\(downloader.searchResults.count))")
@@ -184,9 +211,9 @@ struct DownloaderView: View {
 
             if downloader.albumatyResults.isEmpty && downloader.searchResults.isEmpty && downloader.phase == .idle && !downloader.isSearching {
                 VStack(alignment: .leading, spacing: 10) {
-                    stepRow(number: "1", title: "Type Song Title", subtitle: "For best results, search Arabic titles (e.g. تملي معاك or البخت)", color: .cyan)
-                    stepRow(number: "2", title: "One-Tap MP3 Download", subtitle: "Direct Albumaty MP3s download straight into Documents/Tracks", color: .green)
-                    stepRow(number: "3", title: "Auto Official Cover & ID3", subtitle: "Strict iTunes matching embeds real cover art & ID3v2.3 tags", color: .purple)
+                    stepRow(number: "1", title: "Smart Fuzzy Search", subtitle: "Handles typos, Arabic & Franco (e.g. tamlly maak, تملي معك, البخت)", color: .cyan)
+                    stepRow(number: "2", title: "One-Tap MP3 Download", subtitle: "Matches singer pages & direct MP3s straight into Documents/Tracks", color: .green)
+                    stepRow(number: "3", title: "Auto Cover & Zero Bloat", subtitle: "Embeds ID3v2.3 cover art with strict 350 MB auto-capped cache", color: .purple)
                 }
                 .padding(14)
                 .background(Color.white.opacity(0.045))
@@ -217,20 +244,38 @@ struct DownloaderView: View {
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(song.title)
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                if let artist = song.artist, !artist.isEmpty {
-                    Text(artist)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.green.opacity(0.95))
+                HStack(spacing: 5) {
+                    Text(song.title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
                         .lineLimit(1)
-                } else {
-                    Text("Albumaty • Loading singer...")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.green.opacity(0.75))
-                        .lineLimit(1)
+                    if song.isBestMatch {
+                        Label("BEST", systemImage: "sparkles")
+                            .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.28))
+                            .foregroundColor(.green)
+                            .cornerRadius(4)
+                    }
+                }
+                HStack(spacing: 5) {
+                    if let artist = song.artist, !artist.isEmpty {
+                        Text(artist)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.green.opacity(0.95))
+                            .lineLimit(1)
+                    } else {
+                        Text("Albumaty • Loading singer...")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.green.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                    if let dur = song.durationSeconds {
+                        Text("• \(formatDuration(dur))")
+                            .font(.system(size: 10))
+                            .foregroundColor(.gray)
+                    }
                 }
             }
 
