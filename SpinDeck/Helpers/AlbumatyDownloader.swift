@@ -18,15 +18,21 @@ struct ResolvedAudioLink {
     let initialArtist: String?
 }
 
-/// Native URLSession downloadTask downloader for Albumaty song pages and direct MP3/M4A URLs.
-/// Performs automatic post-processing:
-/// 1) Fetches official Title / Artist / Album / High-Res Cover Art via iTunes Search API.
-/// 2) Writes ID3v2.3 tags directly inside the `.mp3` file so Files app & AirDrop show updated info.
-/// 3) Safely retains the original downloaded file in `Documents/Tracks/` if metadata lookup fails.
+/// Native URLSession Downloader supporting:
+/// 1) Song-Name Search (iTunes official catalog for exact title/artist/cover -> matching Albumaty MP3 page).
+/// 2) Direct Albumaty page URL or direct `.mp3`/`.m4a`/`.wav` URL.
+/// 3) Strict match scoring so wrong song names or album covers are NEVER embedded.
 @MainActor
 final class AlbumatyDownloader: NSObject, ObservableObject {
     @Published var phase: DownloadPhase = .idle
     @Published var isBusy: Bool = false
+
+    // Song-Name Search State
+    @Published var searchResults: [SongSearchResult] = []
+    @Published var isSearching: Bool = false
+    @Published var searchStatusMessage: String?
+    @Published var selectedSearchTrack: SongSearchResult?
+    @Published var failedNeedsDirectLink: Bool = false
 
     private var downloadSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
@@ -52,10 +58,76 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         activeTask = nil
         phase = .idle
         isBusy = false
+        failedNeedsDirectLink = false
     }
+
+    func clearSelectedTrack() {
+        selectedSearchTrack = nil
+    }
+
+    // MARK: - Song-Name Search (iTunes Official Catalog)
+
+    func searchSongs(query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchResults = []
+            searchStatusMessage = nil
+            return
+        }
+
+        isSearching = true
+        searchStatusMessage = nil
+        failedNeedsDirectLink = false
+
+        Task { [weak self] in
+            let hits = await iTunesMetadataService.searchTracks(query: trimmed)
+            guard let self else { return }
+            self.isSearching = false
+            self.searchResults = hits
+            if hits.isEmpty {
+                self.searchStatusMessage = "No exact matches found. Try adding the artist name or switch to Direct Link."
+            }
+        }
+    }
+
+    /// Searches Albumaty for the exact track chosen by the user, downloads the MP3,
+    /// and embeds the exact official title, artist, album, and 600×600 cover art.
+    func startDownload(
+        for track: SongSearchResult,
+        libraryStore: TrackLibraryStore
+    ) {
+        activeTask?.cancel()
+        selectedSearchTrack = track
+        failedNeedsDirectLink = false
+        isBusy = true
+        phase = .analyzing
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let resolved = try await Self.searchAlbumatyForTrack(track)
+                try await self.downloadAndProcess(
+                    resolved: resolved,
+                    referer: resolved.mp3URL,
+                    overrideTrack: track,
+                    libraryStore: libraryStore
+                )
+            } catch is CancellationError {
+                self.isBusy = false
+                self.phase = .idle
+            } catch {
+                self.isBusy = false
+                self.failedNeedsDirectLink = true
+                self.phase = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Direct URL / Albumaty Page Download
 
     func startDownload(
         from inputURLString: String,
+        overrideTrack: SongSearchResult? = nil,
         libraryStore: TrackLibraryStore
     ) {
         let trimmed = inputURLString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -67,90 +139,20 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         }
 
         activeTask?.cancel()
+        failedNeedsDirectLink = false
         isBusy = true
         phase = .analyzing
 
         Task { [weak self] in
             guard let self else { return }
             do {
-                // 1. Resolve direct MP3 link & initial song title/artist
                 let resolved = try await Self.resolveAudioLink(from: url)
-
-                // 2. Download MP3 directly via URLSession downloadTask with live progress
-                let rawSavedURL = try await self.performDownload(
-                    from: resolved.mp3URL,
-                    suggestedName: resolved.initialTitle,
-                    referer: url
+                try await self.downloadAndProcess(
+                    resolved: resolved,
+                    referer: url,
+                    overrideTrack: overrideTrack,
+                    libraryStore: libraryStore
                 )
-
-                // 3. Validate downloaded bytes are actually audio (not an HTML error/challenge page)
-                guard Self.isLikelyAudioFile(at: rawSavedURL) else {
-                    try? FileManager.default.removeItem(at: rawSavedURL)
-                    throw NSError(
-                        domain: "SpinDeckDL",
-                        code: -20,
-                        userInfo: [NSLocalizedDescriptionKey: "The link returned a web page instead of an audio file. Paste a direct MP3 link or try another song page."]
-                    )
-                }
-
-                // 4. Post-Processing: Fetch official metadata & 600x600 cover art from iTunes Search API
-                self.phase = .fetchingMetadata
-                let cleaned = iTunesMetadataService.cleanTitleAndArtist(
-                    rawTitle: resolved.initialTitle,
-                    rawArtist: resolved.initialArtist
-                )
-
-                let official = await iTunesMetadataService.fetchOfficialMetadata(
-                    title: cleaned.title,
-                    artist: cleaned.artist
-                )
-
-                // 5. Write ID3v2.3 tags into the real MP3 file & rename cleanly inside Documents/Tracks/
-                self.phase = .embeddingTags
-                let finalTitle = official?.title ?? cleaned.title
-                let finalArtist = official?.artist ?? (cleaned.artist ?? "Unknown Artist")
-                let finalAlbum = official?.album
-                let coverJPEG = official?.artworkJPEG
-
-                let finalURL = Self.renameSafely(
-                    fileURL: rawSavedURL,
-                    artist: finalArtist,
-                    title: finalTitle
-                )
-
-                var tagMessage = "Saved to Library"
-                do {
-                    let embedded = try AudioTagWriter.embedID3v23(
-                        into: finalURL,
-                        title: finalTitle,
-                        artist: finalArtist,
-                        album: finalAlbum,
-                        artworkJPEG: coverJPEG
-                    )
-                    if let official, embedded {
-                        tagMessage = "Saved with official cover: \(official.artistNameForDisplay(fallback: finalArtist)) – \(official.title)"
-                    } else if official == nil {
-                        tagMessage = "Saved to Documents (no online metadata match — edit anytime in Library)"
-                    }
-                } catch {
-                    // Graceful fallback: keep the downloaded file safely untouched!
-                    tagMessage = "Saved audio file (tag write skipped: \(error.localizedDescription))"
-                }
-
-                // Sync into SpinDeck's Library store (including cover art cache for instant UI display)
-                let coverImage = coverJPEG.flatMap { UIImage(data: $0) }
-                libraryStore.saveMetadata(
-                    for: finalURL,
-                    title: finalTitle,
-                    artist: finalArtist,
-                    album: finalAlbum,
-                    newArtwork: coverImage,
-                    removeExistingArtwork: false,
-                    writeToAudioFile: false // already embedded above
-                )
-
-                self.isBusy = false
-                self.phase = .completed(message: tagMessage, fileURL: finalURL)
             } catch is CancellationError {
                 self.isBusy = false
                 self.phase = .idle
@@ -158,6 +160,215 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
                 self.isBusy = false
                 self.phase = .failed(error.localizedDescription)
             }
+        }
+    }
+
+    // MARK: - Shared Download + Strict Metadata / ID3v2.3 Post-Processing
+
+    private func downloadAndProcess(
+        resolved: ResolvedAudioLink,
+        referer: URL,
+        overrideTrack: SongSearchResult?,
+        libraryStore: TrackLibraryStore
+    ) async throws {
+        let rawSavedURL = try await performDownload(
+            from: resolved.mp3URL,
+            suggestedName: overrideTrack?.title ?? resolved.initialTitle,
+            referer: referer
+        )
+
+        guard Self.isLikelyAudioFile(at: rawSavedURL) else {
+            try? FileManager.default.removeItem(at: rawSavedURL)
+            throw NSError(
+                domain: "SpinDeckDL",
+                code: -20,
+                userInfo: [NSLocalizedDescriptionKey: "The link returned a web page instead of an audio file. Paste a direct .mp3 link instead."]
+            )
+        }
+
+        self.phase = .fetchingMetadata
+        let finalTitle: String
+        let finalArtist: String
+        let finalAlbum: String?
+        let coverJPEG: Data?
+        let matchedOfficially: Bool
+
+        if let overrideTrack {
+            // Use the EXACT official track & cover the user picked from search!
+            finalTitle = overrideTrack.title
+            finalArtist = overrideTrack.artist
+            finalAlbum = overrideTrack.album
+            if let artURL = overrideTrack.artworkURL600 ?? overrideTrack.artworkURL100 {
+                coverJPEG = try? await iTunesMetadataService.downloadJPEG(from: artURL)
+            } else {
+                coverJPEG = nil
+            }
+            matchedOfficially = true
+        } else {
+            let cleaned = iTunesMetadataService.cleanTitleAndArtist(
+                rawTitle: resolved.initialTitle,
+                rawArtist: resolved.initialArtist
+            )
+            let official = await iTunesMetadataService.fetchOfficialMetadata(
+                title: cleaned.title,
+                artist: cleaned.artist
+            )
+            finalTitle = official?.title ?? cleaned.title
+            finalArtist = official?.artist ?? (cleaned.artist ?? "Unknown Artist")
+            finalAlbum = official?.album
+            coverJPEG = official?.artworkJPEG
+            matchedOfficially = (official != nil)
+        }
+
+        // Embed ID3v2.3 tags & rename cleanly inside Documents/Tracks/
+        self.phase = .embeddingTags
+        let finalURL = Self.renameSafely(
+            fileURL: rawSavedURL,
+            artist: finalArtist,
+            title: finalTitle
+        )
+
+        var tagMessage = "Saved to Library"
+        do {
+            let embedded = try AudioTagWriter.embedID3v23(
+                into: finalURL,
+                title: finalTitle,
+                artist: finalArtist,
+                album: finalAlbum,
+                artworkJPEG: coverJPEG
+            )
+            if matchedOfficially && embedded {
+                tagMessage = "Saved with official cover: \(finalArtist) – \(finalTitle)"
+            } else if !matchedOfficially {
+                tagMessage = "Saved with original title (no confident iTunes match — wrong cover avoided)"
+            }
+        } catch {
+            tagMessage = "Saved audio file (tag write skipped: \(error.localizedDescription))"
+        }
+
+        let coverImage = coverJPEG.flatMap { UIImage(data: $0) }
+        libraryStore.saveMetadata(
+            for: finalURL,
+            title: finalTitle,
+            artist: finalArtist,
+            album: finalAlbum,
+            newArtwork: coverImage,
+            removeExistingArtwork: false,
+            writeToAudioFile: false // already embedded above
+        )
+
+        self.isBusy = false
+        self.failedNeedsDirectLink = false
+        self.phase = .completed(message: tagMessage, fileURL: finalURL)
+    }
+
+    // MARK: - Albumaty Song-Name Search Resolver (Strict Match, Respects Anti-Bot Blocks)
+
+    private static func searchAlbumatyForTrack(_ track: SongSearchResult) async throws -> ResolvedAudioLink {
+        let queries = [
+            "\(track.artist) \(track.title)",
+            track.title
+        ]
+
+        var lastBlockMessage: String?
+
+        for q in queries {
+            guard var comps = URLComponents(string: "https://www.albumaty.com/") else { continue }
+            comps.queryItems = [URLQueryItem(name: "s", value: q)]
+            guard let searchURL = comps.url else { continue }
+
+            var request = URLRequest(url: searchURL)
+            request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            request.setValue("ar,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+            request.timeoutInterval = 18
+
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { continue }
+
+            if http.statusCode == 403 || http.statusCode == 503 {
+                lastBlockMessage = "Albumaty blocked automated search (HTTP \(http.statusCode)). Switch to Direct Link and paste the .mp3 URL from Safari — your selected cover & title will be applied automatically."
+                break
+            }
+
+            guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                continue
+            }
+
+            let lowerHTML = html.lowercased()
+            if lowerHTML.contains("cf-challenge") || lowerHTML.contains("verify you are human") || lowerHTML.contains("captcha-delivery") {
+                lastBlockMessage = "Albumaty asked for human verification. Open it in Safari, copy the direct .mp3 link, and paste it in Direct Link mode — your selected cover & title will be applied automatically."
+                break
+            }
+
+            // Extract candidate song links from search result HTML
+            let linkPattern = "<a[^>]+href=[\"'](https?://[^\"']*albumaty[^\"']+)[\"'][^>]*>(.*?)</a>"
+            let rawPairs = extractLinkPairs(in: html, pattern: linkPattern)
+
+            let targetTitleTokens = iTunesMetadataService.normalizedTokens(track.title)
+            let targetArtistTokens = iTunesMetadataService.normalizedTokens(track.artist)
+
+            var scoredPages: [(url: URL, score: Double)] = []
+            var seen = Set<String>()
+
+            for (href, innerHTML) in rawPairs {
+                let lowerHref = href.lowercased()
+                if lowerHref.contains("/category/") || lowerHref.contains("/tag/") || lowerHref.contains("/page/") || lowerHref.contains("?s=") || lowerHref.hasSuffix("albumaty.com/") || lowerHref.hasSuffix("albumaty.com") {
+                    continue
+                }
+                guard let pageURL = URL(string: href), !seen.contains(href) else { continue }
+                seen.insert(href)
+
+                let plainText = innerHTML
+                    .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                    .replacingOccurrences(of: "&amp;", with: "&")
+                let decodedSlug = (pageURL.lastPathComponent.removingPercentEncoding ?? pageURL.lastPathComponent)
+                let combinedTokens = iTunesMetadataService.normalizedTokens("\(plainText) \(decodedSlug)")
+
+                let titleHit = iTunesMetadataService.tokenOverlap(targetTitleTokens, combinedTokens)
+                let artistHit = targetArtistTokens.isEmpty ? 0.0 : iTunesMetadataService.tokenOverlap(targetArtistTokens, combinedTokens)
+                let s = titleHit * 0.72 + artistHit * 0.28
+
+                if titleHit >= 0.45 && s >= 0.42 {
+                    scoredPages.append((pageURL, s))
+                }
+            }
+
+            let bestPages = scoredPages.sorted { $0.score > $1.score }.prefix(3)
+            for candidate in bestPages {
+                if let resolved = try? await resolveAudioLink(from: candidate.url) {
+                    return ResolvedAudioLink(
+                        mp3URL: resolved.mp3URL,
+                        initialTitle: track.title,
+                        initialArtist: track.artist
+                    )
+                }
+            }
+        }
+
+        if let lastBlockMessage {
+            throw NSError(domain: "SpinDeckDL", code: -403, userInfo: [NSLocalizedDescriptionKey: lastBlockMessage])
+        }
+
+        throw NSError(
+            domain: "SpinDeckDL",
+            code: -404,
+            userInfo: [NSLocalizedDescriptionKey: "Couldn't find a matching direct MP3 for \"\(track.artist) – \(track.title)\" automatically. Tap \"Use Direct Link\" below to paste the MP3 URL — SpinDeck will still embed this exact title & cover art."]
+        )
+    }
+
+    private static func extractLinkPairs(in html: String, pattern: String) -> [(String, String)] {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return []
+        }
+        let range = NSRange(html.startIndex..., in: html)
+        return regex.matches(in: html, options: [], range: range).compactMap { match in
+            guard match.numberOfRanges >= 3,
+                  let r1 = Range(match.range(at: 1), in: html),
+                  let r2 = Range(match.range(at: 2), in: html) else {
+                return nil
+            }
+            return (String(html[r1]), String(html[r2]))
         }
     }
 
@@ -172,7 +383,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             return ResolvedAudioLink(mp3URL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist)
         }
 
-        // Fetch HTML page using standard URLSession
         var request = URLRequest(url: url)
         request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -212,7 +422,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             )
         }
 
-        // Extract initial title from og:title, <h1>, or <title>
         let rawTitle = extractFirstMatch(in: html, pattern: "<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']")
             ?? extractFirstMatch(in: html, pattern: "<h1[^>]*>\\s*([^<]+)\\s*</h1>")
             ?? extractFirstMatch(in: html, pattern: "<title[^>]*>\\s*([^<]+)\\s*</title>")
@@ -220,7 +429,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
 
         let cleaned = iTunesMetadataService.cleanTitleAndArtist(rawTitle: rawTitle)
 
-        // Extract MP3 URL candidates (absolute & escaped slashes)
         let unescapedHTML = html.replacingOccurrences(of: "\\/", with: "/")
         var candidates: [String] = []
 
@@ -241,7 +449,6 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             }
         }
 
-        // Resolve relative links and score best MP3 download candidate
         let resolvedURLs: [URL] = candidates.compactMap { raw in
             if let direct = URL(string: raw), direct.scheme != nil {
                 return direct
@@ -359,32 +566,19 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 16), head.count >= 4 else { return false }
 
-        // Reject HTML/JSON error pages
         if let prefix = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            prefix.hasPrefix("<!doc") || prefix.hasPrefix("<html") || prefix.hasPrefix("{") {
             return false
         }
 
         let b = [UInt8](head)
-        // ID3 tag
         if b[0] == 0x49 && b[1] == 0x44 && b[2] == 0x33 { return true }
-        // MPEG audio frame sync
         if b[0] == 0xFF && (b[1] & 0xE0) == 0xE0 { return true }
-        // RIFF (WAV)
         if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 { return true }
-        // fLaC
         if b[0] == 0x66 && b[1] == 0x4C && b[2] == 0x61 && b[3] == 0x43 { return true }
-        // MP4/M4A ftyp box
         if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
-        // Accept sizable binary file fallback (> 50 KB)
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
         return size > 50_000
-    }
-}
-
-private extension OfficialTrackMetadata {
-    func artistNameForDisplay(fallback: String) -> String {
-        artist.isEmpty ? fallback : artist
     }
 }
 

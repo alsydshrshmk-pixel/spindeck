@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct MixerStripView: View {
     @EnvironmentObject var engine: DJEngine
@@ -124,6 +125,45 @@ struct MixerStripView: View {
 
                     Slider(value: $engine.crossfader, in: -1.0...1.0)
                         .tint(engine.crossfader < -0.05 ? DeckID.a.accentColor : (engine.crossfader > 0.05 ? DeckID.b.accentColor : .white))
+                }
+            }
+
+            // On-device AI Audio Quality Enhancer (Smart Mastering) toggle for both decks
+            HStack(spacing: 8) {
+                let bothOn = deckA.isAIEnhanceEnabled && deckB.isAIEnhanceEnabled
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    let next = !bothOn
+                    deckA.isAIEnhanceEnabled = next
+                    deckB.isAIEnhanceEnabled = next
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: bothOn ? "sparkles" : "waveform.path.badge.plus")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(bothOn ? "AI ENHANCE ON" : "AI ENHANCE")
+                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                            .tracking(0.6)
+                        Spacer()
+                        Text(bothOn ? "HD MASTER" : "OFF")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(bothOn ? Color.black.opacity(0.25) : Color.white.opacity(0.08))
+                            .cornerRadius(4)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        bothOn
+                            ? LinearGradient(colors: [.cyan, .purple], startPoint: .leading, endPoint: .trailing)
+                            : LinearGradient(colors: [Color.white.opacity(0.06), Color.white.opacity(0.04)], startPoint: .leading, endPoint: .trailing)
+                    )
+                    .foregroundColor(bothOn ? .white : .white.opacity(0.70))
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(bothOn ? Color.cyan.opacity(0.65) : Color.white.opacity(0.10), lineWidth: 0.8)
+                    )
                 }
             }
         }

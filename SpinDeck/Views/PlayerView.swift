@@ -52,6 +52,7 @@ struct PlayerView: View {
     }
 
     private var hasActiveFX: Bool {
+        deck.isAIEnhanceEnabled ||
         (deck.isReverbActive && deck.reverbWetDry > 0.01) ||
         (deck.isEchoActive && deck.echoWetDry > 0.01) ||
         deck.isAIStemsReady ||
@@ -107,7 +108,7 @@ struct PlayerView: View {
                     // Secondary Apple Music Utility Row (Shuffle / Repeat / FX & AI / Queue)
                     utilityRow
                         .padding(.horizontal, 26)
-                        .padding(.bottom, isCompactHeight ? 82 : 96)
+                        .padding(.bottom, isCompactHeight ? 58 : 66)
                 }
             }
         }
@@ -353,6 +354,9 @@ struct PlayerView: View {
                     }
                     if let bpm = deck.track?.bpm, bpm > 0 {
                         metaBadge("\(Int(bpm.rounded())) BPM", tint: .cyan)
+                    }
+                    if deck.isAIEnhanceEnabled {
+                        metaBadge("AI HD", tint: .purple)
                     }
                     if deck.isAIStemsReady {
                         metaBadge("AI READY", tint: .green)
@@ -618,6 +622,72 @@ private struct PlayerFXSheet: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 14) {
+                        // On-Device AI Audio Quality Enhancer (Smart Mastering)
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    Circle()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: deck.isAIEnhanceEnabled ? [.cyan, .purple] : [Color.white.opacity(0.12), Color.white.opacity(0.08)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .frame(width: 38, height: 38)
+                                    Image(systemName: deck.isAIEnhanceEnabled ? "sparkles" : "waveform.path.badge.plus")
+                                        .font(.system(size: 17, weight: .bold))
+                                        .foregroundColor(.white)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("AI AUDIO ENHANCE")
+                                        .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                                        .foregroundColor(deck.isAIEnhanceEnabled ? .cyan : .white)
+                                    Text("Smart clarity, vocal presence, bass punch, wide stereo & limiter")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.gray)
+                                        .lineLimit(2)
+                                }
+
+                                Spacer()
+
+                                Toggle("", isOn: $deck.isAIEnhanceEnabled)
+                                    .labelsHidden()
+                                    .tint(.cyan)
+                                    .onChange(of: deck.isAIEnhanceEnabled) { _ in
+                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    }
+                            }
+
+                            if deck.isAIEnhanceEnabled {
+                                HStack(spacing: 8) {
+                                    Text("STRENGTH")
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.65))
+                                    Slider(value: $deck.aiEnhanceAmount, in: 0.15...1.0)
+                                        .tint(.cyan)
+                                    Text("\(Int((deck.aiEnhanceAmount * 100).rounded()))%")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .frame(width: 36, alignment: .trailing)
+                                }
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+                        }
+                        .padding(14)
+                        .background(
+                            deck.isAIEnhanceEnabled
+                                ? Color.cyan.opacity(0.11)
+                                : Color.white.opacity(0.05)
+                        )
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(deck.isAIEnhanceEnabled ? Color.cyan.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+                        )
+                        .animation(.spring(response: 0.28, dampingFraction: 0.8), value: deck.isAIEnhanceEnabled)
+
                         // Reverb Preset Picker + Post-Fader Intensity Bar
                         VStack(spacing: 10) {
                             HStack {

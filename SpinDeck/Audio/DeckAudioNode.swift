@@ -61,6 +61,10 @@ private final class DeckRenderCore: @unchecked Sendable {
     var echoDelaySeconds: Float = 0.36
     var echoFeedback: Float = 0.44
 
+    // On-Device AI Audio Quality Enhancer (Smart Mastering)
+    var aiEnhanceEnabled: Bool = false
+    var aiEnhanceAmount: Float = 0.80
+
     // Live audio-thread-computed RMS meter
     var outputPeak: Float = 0.0
 
@@ -75,6 +79,7 @@ private final class DeckRenderCore: @unchecked Sendable {
 
     private let reverb: StereoHallReverb
     private let echo: StereoEchoDelay
+    private let enhancer: StereoMasterEnhancer
 
     private var smoothedDryGain: Float = 0.0
     private var smoothedReverbSend: Float = 0.0
@@ -84,6 +89,7 @@ private final class DeckRenderCore: @unchecked Sendable {
         self.sampleRate = Float(sampleRate)
         self.reverb = StereoHallReverb(sampleRate: sampleRate)
         self.echo = StereoEchoDelay(sampleRate: sampleRate)
+        self.enhancer = StereoMasterEnhancer(sampleRate: sampleRate)
         // Vocal presence bandpass for live Mid/Side preview before AI Split runs
         stemVocalHP.configureHighPass(cutoffHz: 220, sampleRate: self.sampleRate, q: 0.7071)
         stemVocalLP.configureLowPass(cutoffHz: 5200, sampleRate: self.sampleRate, q: 0.7071)
@@ -99,6 +105,7 @@ private final class DeckRenderCore: @unchecked Sendable {
         withLock {
             reverb.reset()
             echo.reset()
+            enhancer.reset()
             smoothedReverbSend = 0
             smoothedEchoSend = 0
         }
@@ -135,6 +142,8 @@ private final class DeckRenderCore: @unchecked Sendable {
         var echoTarget: Float = 0
         var echoDelay: Float = 0.36
         var echoFB: Float = 0.44
+        var enhOn = false
+        var enhAmt: Float = 0.80
         var needsEQ = false
         var lowDB: Float = 0, midDB: Float = 0, highDB: Float = 0, filtVal: Float = 0
 
@@ -163,6 +172,8 @@ private final class DeckRenderCore: @unchecked Sendable {
         echoTarget = echoSendTarget
         echoDelay = echoDelaySeconds
         echoFB = echoFeedback
+        enhOn = aiEnhanceEnabled
+        enhAmt = aiEnhanceAmount
         if eqDirty {
             needsEQ = true
             lowDB = eqLowDB
@@ -284,12 +295,15 @@ private final class DeckRenderCore: @unchecked Sendable {
                 feedback: echoFB
             )
 
-            // 7. Sum clean DRY + WET Reverb + WET Echo with gentle soft-limiter
+            // 7. Sum clean DRY + WET Reverb + WET Echo
             let sumL = postL + wetRev.0 + wetEcho.0 * 0.85
             let sumR = postR + wetRev.1 + wetEcho.1 * 0.85
 
-            let finalL = softClip(sumL)
-            let finalR = softClip(sumR)
+            // 8. Optional On-Device AI Audio Quality Enhancer (Smart Mastering DSP)
+            let enhanced = enhancer.process(left: sumL, right: sumR, enabled: enhOn, amount: enhAmt)
+
+            let finalL = softClip(enhanced.0)
+            let finalR = softClip(enhanced.1)
 
             let p = max(abs(finalL), abs(finalR))
             if p > maxPeak { maxPeak = p }
@@ -467,6 +481,23 @@ final class DeckController: ObservableObject, Identifiable {
     }
 
     @Published var isWashActive: Bool = false
+
+    // On-device AI Audio Quality Enhancer (Smart Mastering DSP)
+    @Published var isAIEnhanceEnabled: Bool = false {
+        didSet {
+            renderCore.withLock { renderCore.aiEnhanceEnabled = isAIEnhanceEnabled }
+        }
+    }
+    @Published var aiEnhanceAmount: Float = 0.80 {
+        didSet {
+            let clamped = min(1.0, max(0.0, aiEnhanceAmount))
+            if clamped != aiEnhanceAmount {
+                aiEnhanceAmount = clamped
+                return
+            }
+            renderCore.withLock { renderCore.aiEnhanceAmount = clamped }
+        }
+    }
 
     // Hot Cues (4 slots, in seconds)
     @Published var hotCues: [TimeInterval?] = [nil, nil, nil, nil]

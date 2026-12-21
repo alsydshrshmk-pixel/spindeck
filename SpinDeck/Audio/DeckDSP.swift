@@ -592,3 +592,102 @@ final class StereoEchoDelay {
         return (dampL, dampR)
     }
 }
+
+// MARK: - On-Device AI Audio Quality Enhancer (Smart Mastering DSP)
+
+/// Zero-allocation real-time mastering chain designed to restore clarity, punch,
+/// air, and stereo width to compressed MP3s or mobile recordings without clipping.
+/// Crossfades smoothly between dry and enhanced paths for click-free A/B toggling.
+final class StereoMasterEnhancer {
+    private var subHPF = BiquadFilter()
+    private var lowPunch = BiquadFilter()
+    private var mudCut = BiquadFilter()
+    private var vocalPresence = BiquadFilter()
+    private var airShelf = BiquadFilter()
+    private var exciterHPF = BiquadFilter()
+
+    private var smoothedMix: Float = 0.0
+    private var envelope: Float = 0.0
+    private let envAttack: Float
+    private let envRelease: Float
+    private let sampleRate: Float
+
+    init(sampleRate: Double = 44100.0) {
+        self.sampleRate = Float(sampleRate)
+        self.envAttack = exp(-1.0 / Float(sampleRate * 0.004))
+        self.envRelease = exp(-1.0 / Float(sampleRate * 0.095))
+
+        // Studio mastering curve tuned for modern Arabic & Pop/EDM tracks
+        subHPF.configureHighPass(cutoffHz: 30.0, sampleRate: self.sampleRate, q: 0.7071)
+        lowPunch.configureLowShelf(freqHz: 85.0, gainDB: 2.6, sampleRate: self.sampleRate, slope: 0.75)
+        mudCut.configurePeaking(freqHz: 340.0, gainDB: -1.7, q: 1.15, sampleRate: self.sampleRate)
+        vocalPresence.configurePeaking(freqHz: 3200.0, gainDB: 2.3, q: 0.90, sampleRate: self.sampleRate)
+        airShelf.configureHighShelf(freqHz: 10500.0, gainDB: 3.1, sampleRate: self.sampleRate, slope: 0.75)
+        exciterHPF.configureHighPass(cutoffHz: 4600.0, sampleRate: self.sampleRate, q: 0.7071)
+    }
+
+    func reset() {
+        subHPF.reset()
+        lowPunch.reset()
+        mudCut.reset()
+        vocalPresence.reset()
+        airShelf.reset()
+        exciterHPF.reset()
+        smoothedMix = 0.0
+        envelope = 0.0
+    }
+
+    @inline(__always)
+    func process(left: Float, right: Float, enabled: Bool, amount: Float) -> (Float, Float) {
+        let targetMix: Float = enabled ? min(1.0, max(0.0, amount)) : 0.0
+        smoothedMix += (targetMix - smoothedMix) * 0.0022 // ~10ms click-free fade
+
+        if smoothedMix < 0.001 {
+            return (left, right)
+        }
+
+        // 1. Clean sub-rumble & apply clarity mastering EQ curve
+        let s0 = subHPF.process(left: left, right: right)
+        let s1 = lowPunch.process(left: s0.0, right: s0.1)
+        let s2 = mudCut.process(left: s1.0, right: s1.1)
+        let s3 = vocalPresence.process(left: s2.0, right: s2.1)
+        let s4 = airShelf.process(left: s3.0, right: s3.1)
+
+        // 2. Subtle high-band harmonic exciter restores lost MP3 sheen & sparkle
+        let hi = exciterHPF.process(left: s4.0, right: s4.1)
+        let exL = tanh(hi.0 * 1.9) * 0.11
+        let exR = tanh(hi.1 * 1.9) * 0.11
+        var procL = s4.0 + exL
+        var procR = s4.1 + exR
+
+        // 3. Gentle Mid/Side stereo widening (preserves tight centered kick & vocal)
+        let mid = 0.5 * (procL + procR)
+        let side = 0.5 * (procL - procR) * 1.18
+        procL = mid + side
+        procR = mid - side
+
+        // 4. Transparent RMS/peak glue compressor + makeup gain for fuller loudness
+        let peak = max(abs(procL), abs(procR))
+        if peak > envelope {
+            envelope = envAttack * envelope + (1.0 - envAttack) * peak
+        } else {
+            envelope = envRelease * envelope + (1.0 - envRelease) * peak
+        }
+
+        let threshold: Float = 0.48
+        var compGain: Float = 1.12 // subtle +1 dB clarity lift
+        if envelope > threshold {
+            let over = envelope / threshold
+            compGain *= pow(over, -0.32) // gentle ~1.5:1 glue compression
+        }
+
+        let enhL = procL * compGain
+        let enhR = procR * compGain
+
+        // 5. Smooth wet/dry crossfade
+        let outL = left + (enhL - left) * smoothedMix
+        let outR = right + (enhR - right) * smoothedMix
+        return (outL, outR)
+    }
+}
+

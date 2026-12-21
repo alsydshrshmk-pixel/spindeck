@@ -121,13 +121,13 @@ struct ContentView: View {
 
                 if selectedTab == .library {
                     miniPlayerBar
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 floatingTabBar
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, 36)
+                    .padding(.bottom, 2)
             }
         }
         .sheet(item: $libraryTargetDeck) { targetDeck in
@@ -343,7 +343,7 @@ struct ContentView: View {
                             MixerStripView(deckA: engine.deckA, deckB: engine.deckB)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.bottom, 86)
+                        .padding(.bottom, 66)
                     } else {
                         // iPhone Portrait Layout: Stacked Decks + Console Mixer
                         VStack(spacing: 10) {
@@ -364,7 +364,7 @@ struct ContentView: View {
                             )
                         }
                         .padding(.horizontal, 10)
-                        .padding(.bottom, 86)
+                        .padding(.bottom, 66)
                     }
                 }
             }
@@ -449,39 +449,40 @@ struct ContentView: View {
     }
 
     private var floatingTabBar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(AppTab.allCases, id: \.self) { tab in
                 let isSelected = (selectedTab == tab)
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                         selectedTab = tab
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    VStack(spacing: 2) {
                         Image(systemName: tab.iconName)
-                            .font(.system(size: 14.5, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                         Text(tab.rawValue)
-                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
                     }
-                    .foregroundColor(isSelected ? .white : .white.opacity(0.55))
+                    .foregroundColor(isSelected ? .white : .white.opacity(0.50))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 5)
                     .background(
                         isSelected
-                            ? Capsule().fill(Color.white.opacity(0.16))
+                            ? Capsule().fill(Color.white.opacity(0.14))
                             : Capsule().fill(Color.clear)
                     )
                 }
             }
         }
-        .padding(5)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
         .overlay(
-            Capsule().stroke(Color.white.opacity(0.15), lineWidth: 0.8)
+            Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.7)
         )
-        .shadow(color: .black.opacity(0.48), radius: 16, y: 6)
+        .shadow(color: .black.opacity(0.42), radius: 10, y: 3)
     }
 
     // MARK: - Actions & Helpers

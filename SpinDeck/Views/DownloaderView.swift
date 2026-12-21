@@ -1,9 +1,16 @@
 import SwiftUI
 import UIKit
 
-/// Native URLSession Downloader sheet for Albumaty song pages and direct MP3/M4A/WAV links.
-/// Automatically fetches official Title/Artist/Album/High-Res Cover Art via iTunes Search API
-/// and embeds real ID3v2.3 tags into saved MP3 files.
+private enum DownloaderMode: String, CaseIterable, Identifiable {
+    case search = "Search by Name"
+    case link = "Direct Link"
+
+    var id: String { rawValue }
+}
+
+/// Native Song Search & Downloader sheet:
+/// - Search by song/artist name (shows exact official cover & info from iTunes catalog, then locates & downloads MP3).
+/// - Direct Link fallback (supports Albumaty pages and direct `.mp3` / `.m4a` links, optionally applying a chosen search track's official cover).
 struct DownloaderView: View {
     @ObservedObject var downloader: AlbumatyDownloader
     @ObservedObject var libraryStore: TrackLibraryStore
@@ -11,6 +18,8 @@ struct DownloaderView: View {
     let onLoadToDeck: (LibraryTrackItem, DeckID) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var mode: DownloaderMode = .search
+    @State private var searchQuery = ""
     @State private var urlInput = ""
 
     private var completedTrackItem: LibraryTrackItem? {
@@ -26,136 +35,32 @@ struct DownloaderView: View {
                 Color(red: 0.035, green: 0.042, blue: 0.068).ignoresSafeArea()
 
                 ScrollView(showsIndicators: false) {
-                    VStack(spacing: 18) {
-                        // Hero Header
-                        VStack(spacing: 8) {
-                            ZStack {
-                                Circle()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [DeckID.a.accentColor.opacity(0.28), DeckID.b.accentColor.opacity(0.25)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                                    .frame(width: 62, height: 62)
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.system(size: 32, weight: .semibold))
-                                    .foregroundStyle(
-                                        LinearGradient(
-                                            colors: [.cyan, .purple],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                            }
-
-                            Text("Native Audio Downloader")
-                                .font(.system(size: 20, weight: .bold, design: .rounded))
-                                .foregroundColor(.white)
-
-                            Text("Paste an Albumaty song page or direct .mp3 / .m4a link.\nSpinDeck saves it locally and auto-fetches official cover art & ID3 tags.")
-                                .font(.system(size: 12.5))
-                                .foregroundColor(.gray)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 12)
-                        }
-                        .padding(.top, 8)
-
-                        // URL Input Box
-                        VStack(spacing: 10) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "link")
-                                    .foregroundColor(.cyan)
-                                    .font(.system(size: 14, weight: .semibold))
-
-                                TextField("https://www.albumaty.com/... or .mp3", text: $urlInput)
-                                    .font(.system(size: 13.5))
-                                    .foregroundColor(.white)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .submitLabel(.go)
-                                    .onSubmit {
-                                        startIfValid()
-                                    }
-
-                                if !urlInput.isEmpty {
-                                    Button {
-                                        urlInput = ""
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundColor(.gray)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 12)
-                            .background(Color.white.opacity(0.08))
-                            .cornerRadius(12)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                            )
-
-                            HStack(spacing: 10) {
-                                Button {
-                                    if let pasted = UIPasteboard.general.string {
-                                        urlInput = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    }
-                                } label: {
-                                    Label("Paste", systemImage: "doc.on.clipboard")
-                                        .font(.system(size: 13, weight: .bold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
-                                        .background(Color.white.opacity(0.10))
-                                        .foregroundColor(.white)
-                                        .cornerRadius(11)
-                                }
-                                .disabled(downloader.isBusy)
-
-                                Button {
-                                    if downloader.isBusy {
-                                        downloader.reset()
-                                    } else {
-                                        startIfValid()
-                                    }
-                                } label: {
-                                    Label(
-                                        downloader.isBusy ? "Cancel" : "Download",
-                                        systemImage: downloader.isBusy ? "xmark" : "arrow.down.to.line"
-                                    )
-                                    .font(.system(size: 13, weight: .black))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        downloader.isBusy
-                                            ? LinearGradient(colors: [.red.opacity(0.8), .orange.opacity(0.75)], startPoint: .leading, endPoint: .trailing)
-                                            : LinearGradient(colors: [.cyan, .blue], startPoint: .leading, endPoint: .trailing)
-                                    )
-                                    .foregroundColor(.white)
-                                    .cornerRadius(11)
-                                }
-                                .disabled(!downloader.isBusy && urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    VStack(spacing: 16) {
+                        // Segmented Mode Picker: Search by Name vs Direct Link
+                        Picker("Mode", selection: $mode) {
+                            ForEach(DownloaderMode.allCases) { m in
+                                Text(m.rawValue).tag(m)
                             }
                         }
-                        .padding(14)
-                        .background(Color.white.opacity(0.04))
-                        .cornerRadius(16)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                        )
+                        .pickerStyle(.segmented)
+                        .padding(.top, 4)
 
-                        // Live Phase / Progress / Result Card
-                        phaseCard
+                        // Active Download / Completed / Failed Status Card
+                        if downloader.phase != .idle {
+                            phaseCard
+                        }
+
+                        if mode == .search {
+                            searchModeSection
+                        } else {
+                            directLinkModeSection
+                        }
 
                         // Storage Info Note
                         HStack(spacing: 10) {
                             Image(systemName: "folder.fill")
                                 .foregroundColor(.cyan.opacity(0.8))
-                            Text("Saved to Files → On My iPhone → SpinDeck → Tracks with real embedded ID3v2.3 Title, Artist, Album & Cover Art.")
+                            Text("Files save to Files → On My iPhone → SpinDeck → Tracks with embedded ID3v2.3 Title, Artist, Album & Cover Art.")
                                 .font(.system(size: 11))
                                 .foregroundColor(.gray)
                             Spacer()
@@ -167,7 +72,7 @@ struct DownloaderView: View {
                     .padding(16)
                 }
             }
-            .navigationTitle("Downloader")
+            .navigationTitle("Download Song")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -180,24 +85,298 @@ struct DownloaderView: View {
         .preferredColorScheme(.dark)
     }
 
+    // MARK: - Search by Name Mode
+
+    private var searchModeSection: some View {
+        VStack(spacing: 14) {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.cyan)
+                        .font(.system(size: 14, weight: .bold))
+
+                    TextField("Song or artist (Arabic / English)", text: $searchQuery)
+                        .font(.system(size: 14))
+                        .foregroundColor(.white)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit {
+                            triggerSearch()
+                        }
+
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                            downloader.searchResults = []
+                            downloader.searchStatusMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.gray)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.08))
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                )
+
+                Button {
+                    triggerSearch()
+                } label: {
+                    HStack(spacing: 8) {
+                        if downloader.isSearching {
+                            ProgressView().tint(.white).scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        Text(downloader.isSearching ? "Searching..." : "Search Song")
+                            .font(.system(size: 13.5, weight: .black))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(LinearGradient(colors: [.cyan, .blue], startPoint: .leading, endPoint: .trailing))
+                    .foregroundColor(.white)
+                    .cornerRadius(11)
+                }
+                .disabled(downloader.isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.04))
+            .cornerRadius(16)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
+
+            if let msg = downloader.searchStatusMessage {
+                Text(msg)
+                    .font(.system(size: 12))
+                    .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+            }
+
+            if !downloader.searchResults.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("PICK THE EXACT SONG (\(downloader.searchResults.count))")
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.55))
+                        .padding(.horizontal, 4)
+
+                    ForEach(downloader.searchResults) { track in
+                        searchResultRow(track)
+                    }
+                }
+            } else if downloader.phase == .idle && !downloader.isSearching {
+                VStack(alignment: .leading, spacing: 10) {
+                    stepRow(number: "1", title: "Type Song Name", subtitle: "Search Arabic or English songs without copying URLs", color: .cyan)
+                    stepRow(number: "2", title: "Confirm Official Cover", subtitle: "Pick the exact track so the name & album cover are never wrong", color: .purple)
+                    stepRow(number: "3", title: "Auto-Download & Tag", subtitle: "Downloads MP3 directly and embeds real ID3v2.3 tags", color: .green)
+                }
+                .padding(14)
+                .background(Color.white.opacity(0.045))
+                .cornerRadius(16)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            }
+        }
+    }
+
+    private func searchResultRow(_ track: SongSearchResult) -> some View {
+        let isSelectedBusy = downloader.isBusy && downloader.selectedSearchTrack?.id == track.id
+        return HStack(spacing: 11) {
+            AsyncImage(url: track.artworkURL100 ?? track.artworkURL600) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().scaledToFill()
+                default:
+                    Image("SpinDeckLogo").resizable().scaledToFill().opacity(0.75)
+                }
+            }
+            .frame(width: 50, height: 50)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text(track.artist)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.cyan.opacity(0.9))
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if let album = track.album, !album.isEmpty {
+                        Text(album)
+                            .lineLimit(1)
+                    }
+                    if let dur = track.durationSeconds {
+                        Text("• \(formatDuration(dur))")
+                    }
+                }
+                .font(.system(size: 10))
+                .foregroundColor(.gray)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                downloader.startDownload(for: track, libraryStore: libraryStore)
+            } label: {
+                if isSelectedBusy {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                        .tint(.black)
+                        .frame(width: 34, height: 34)
+                        .background(Color.cyan)
+                        .clipShape(Circle())
+                } else {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 13.5, weight: .black))
+                        .foregroundColor(.black)
+                        .frame(width: 34, height: 34)
+                        .background(Color.cyan)
+                        .clipShape(Circle())
+                }
+            }
+            .disabled(downloader.isBusy)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.06))
+        .cornerRadius(13)
+        .overlay(
+            RoundedRectangle(cornerRadius: 13)
+                .stroke(Color.white.opacity(0.09), lineWidth: 0.8)
+        )
+    }
+
+    // MARK: - Direct Link Mode
+
+    private var directLinkModeSection: some View {
+        VStack(spacing: 12) {
+            if let picked = downloader.selectedSearchTrack {
+                HStack(spacing: 10) {
+                    AsyncImage(url: picked.artworkURL100 ?? picked.artworkURL600) { phase in
+                        switch phase {
+                        case .success(let img): img.resizable().scaledToFill()
+                        default: Image("SpinDeckLogo").resizable().scaledToFill()
+                        }
+                    }
+                    .frame(width: 38, height: 38)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Will apply exact cover & info:")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.cyan)
+                        Text("\(picked.artist) – \(picked.title)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button {
+                        downloader.clearSelectedTrack()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.gray)
+                    }
+                }
+                .padding(10)
+                .background(Color.cyan.opacity(0.11))
+                .cornerRadius(12)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
+            }
+
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "link")
+                        .foregroundColor(.cyan)
+                        .font(.system(size: 14, weight: .semibold))
+
+                    TextField("https://... or direct .mp3 link", text: $urlInput)
+                        .font(.system(size: 13.5))
+                        .foregroundColor(.white)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .onSubmit { startDirectDownload() }
+
+                    if !urlInput.isEmpty {
+                        Button { urlInput = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.08))
+                .cornerRadius(12)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.14), lineWidth: 1))
+
+                HStack(spacing: 10) {
+                    Button {
+                        if let pasted = UIPasteboard.general.string {
+                            urlInput = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(Color.white.opacity(0.10))
+                            .foregroundColor(.white)
+                            .cornerRadius(11)
+                    }
+                    .disabled(downloader.isBusy)
+
+                    Button {
+                        if downloader.isBusy {
+                            downloader.reset()
+                        } else {
+                            startDirectDownload()
+                        }
+                    } label: {
+                        Label(
+                            downloader.isBusy ? "Cancel" : "Download",
+                            systemImage: downloader.isBusy ? "xmark" : "arrow.down.to.line"
+                        )
+                        .font(.system(size: 13, weight: .black))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            downloader.isBusy
+                                ? LinearGradient(colors: [.red.opacity(0.8), .orange.opacity(0.75)], startPoint: .leading, endPoint: .trailing)
+                                : LinearGradient(colors: [.cyan, .blue], startPoint: .leading, endPoint: .trailing)
+                        )
+                        .foregroundColor(.white)
+                        .cornerRadius(11)
+                    }
+                    .disabled(!downloader.isBusy && urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.04))
+            .cornerRadius(16)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        }
+    }
+
+    // MARK: - Live Progress & Result Card
+
     @ViewBuilder
     private var phaseCard: some View {
         switch downloader.phase {
         case .idle:
-            VStack(alignment: .leading, spacing: 10) {
-                stepRow(number: "1", title: "Direct Native Download", subtitle: "Extracts MP3 and streams via URLSession downloadTask", color: .cyan)
-                stepRow(number: "2", title: "Official iTunes Metadata", subtitle: "Matches Title, Artist, Album & 600×600 Cover Art automatically", color: .purple)
-                stepRow(number: "3", title: "Real ID3v2.3 Tagging", subtitle: "Embeds tags directly inside the MP3 file for iOS Files app", color: .green)
-            }
-            .padding(14)
-            .background(Color.white.opacity(0.045))
-            .cornerRadius(16)
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            EmptyView()
 
         case .analyzing:
             statusProgressCard(
-                title: "Analyzing Link...",
-                subtitle: "Finding direct audio stream on the page",
+                title: "Finding Audio Stream...",
+                subtitle: downloader.selectedSearchTrack.map { "Matching \"\($0.artist) – \($0.title)\"" } ?? "Analyzing link...",
                 tint: .cyan,
                 progress: nil
             )
@@ -215,8 +394,8 @@ struct DownloaderView: View {
 
         case .fetchingMetadata:
             statusProgressCard(
-                title: "Fetching Official Cover & Info...",
-                subtitle: "Querying iTunes Search API (no login required)",
+                title: "Verifying Cover & Track Info...",
+                subtitle: "Strict match check (prevents wrong covers)",
                 tint: .purple,
                 progress: nil
             )
@@ -230,7 +409,7 @@ struct DownloaderView: View {
             )
 
         case .completed(let message, let fileURL):
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 HStack(spacing: 12) {
                     if let item = completedTrackItem,
                        let path = item.artworkPath,
@@ -238,26 +417,24 @@ struct DownloaderView: View {
                         Image(uiImage: uiImage)
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 64, height: 64)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .frame(width: 60, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 11))
                     } else {
                         Image("SpinDeckLogo")
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 64, height: 64)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .frame(width: 60, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 11))
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
                         Label("Download Complete", systemImage: "checkmark.circle.fill")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.green)
-
                         Text(completedTrackItem?.title ?? fileURL.deletingPathExtension().lastPathComponent)
                             .font(.system(size: 15, weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
-
                         Text(completedTrackItem?.artist ?? message)
                             .font(.system(size: 12))
                             .foregroundColor(.gray)
@@ -267,7 +444,7 @@ struct DownloaderView: View {
                 }
 
                 Text(message)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundColor(.white.opacity(0.75))
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -280,7 +457,7 @@ struct DownloaderView: View {
                             Label("Play Now", systemImage: "play.fill")
                                 .font(.system(size: 12, weight: .bold))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                                .padding(.vertical, 9)
                                 .background(Color.cyan)
                                 .foregroundColor(.black)
                                 .cornerRadius(10)
@@ -292,8 +469,8 @@ struct DownloaderView: View {
                         } label: {
                             Text("Deck A")
                                 .font(.system(size: 12, weight: .bold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
                                 .background(DeckID.a.accentColor.opacity(0.20))
                                 .foregroundColor(DeckID.a.accentColor)
                                 .cornerRadius(10)
@@ -305,8 +482,8 @@ struct DownloaderView: View {
                         } label: {
                             Text("Deck B")
                                 .font(.system(size: 12, weight: .bold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
                                 .background(DeckID.b.accentColor.opacity(0.20))
                                 .foregroundColor(DeckID.b.accentColor)
                                 .cornerRadius(10)
@@ -316,9 +493,10 @@ struct DownloaderView: View {
 
                 Button {
                     urlInput = ""
+                    downloader.clearSelectedTrack()
                     downloader.reset()
                 } label: {
-                    Text("Download Another Song")
+                    Text("Done / Download Another")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.white.opacity(0.8))
                 }
@@ -330,21 +508,38 @@ struct DownloaderView: View {
 
         case .failed(let errorMessage):
             VStack(alignment: .leading, spacing: 8) {
-                Label("Download Failed", systemImage: "exclamationmark.triangle.fill")
+                Label("Couldn't Auto-Download", systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundColor(.orange)
 
                 Text(errorMessage)
                     .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(.white.opacity(0.88))
                     .fixedSize(horizontal: false, vertical: true)
 
-                Button {
-                    downloader.reset()
-                } label: {
-                    Text("Dismiss")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(.cyan)
+                HStack(spacing: 12) {
+                    if downloader.failedNeedsDirectLink {
+                        Button {
+                            mode = .link
+                            downloader.reset()
+                        } label: {
+                            Text("Use Direct Link")
+                                .font(.system(size: 12, weight: .bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.cyan.opacity(0.22))
+                                .foregroundColor(.cyan)
+                                .cornerRadius(8)
+                        }
+                    }
+
+                    Button {
+                        downloader.reset()
+                    } label: {
+                        Text("Dismiss")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.gray)
+                    }
                 }
                 .padding(.top, 2)
             }
@@ -359,8 +554,7 @@ struct DownloaderView: View {
     private func statusProgressCard(title: String, subtitle: String, tint: Color, progress: Double?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                ProgressView()
-                    .tint(tint)
+                ProgressView().tint(tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 14, weight: .bold))
@@ -368,8 +562,14 @@ struct DownloaderView: View {
                     Text(subtitle)
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(.gray)
+                        .lineLimit(1)
                 }
                 Spacer()
+                Button("Cancel") {
+                    downloader.reset()
+                }
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.red.opacity(0.9))
             }
 
             if let progress {
@@ -404,10 +604,27 @@ struct DownloaderView: View {
         }
     }
 
-    private func startIfValid() {
+    private func triggerSearch() {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        downloader.searchSongs(query: trimmed)
+    }
+
+    private func startDirectDownload() {
         let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        downloader.startDownload(from: trimmed, libraryStore: libraryStore)
+        downloader.startDownload(
+            from: trimmed,
+            overrideTrack: downloader.selectedSearchTrack,
+            libraryStore: libraryStore
+        )
+    }
+
+    private func formatDuration(_ sec: Int) -> String {
+        let m = sec / 60
+        let s = sec % 60
+        return String(format: "%d:%02d", m, s)
     }
 }
