@@ -104,7 +104,7 @@ struct TrackLibraryView: View {
                     .listStyle(.insetGrouped)
                     .safeAreaInset(edge: .bottom) {
                         if isTabMode {
-                            Color.clear.frame(height: 118)
+                            Color.clear.frame(height: 14)
                         }
                     }
                 }
@@ -683,7 +683,7 @@ private struct PlaylistDetailView: View {
             .scrollContentBackground(.hidden)
             .listStyle(.insetGrouped)
             .safeAreaInset(edge: .bottom) {
-                Color.clear.frame(height: 118)
+                Color.clear.frame(height: 14)
             }
         }
         .navigationTitle(currentPlaylist.name)

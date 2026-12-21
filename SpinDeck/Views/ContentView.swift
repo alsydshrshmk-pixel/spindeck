@@ -34,7 +34,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        VStack(spacing: 0) {
             // Active Tab Content (audio runs persistently in DJEngine across all tabs!)
             Group {
                 switch selectedTab {
@@ -99,9 +99,7 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // Floating Mini-Player (on Library tab) + Floating Glass Tab Bar
-            VStack(spacing: 8) {
+            .overlay(alignment: .bottom) {
                 if let toastMessage {
                     HStack(spacing: 7) {
                         Image(systemName: "checkmark.circle.fill")
@@ -116,9 +114,13 @@ struct ContentView: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Color.green.opacity(0.45), lineWidth: 0.8))
                     .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                    .padding(.bottom, 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+            }
 
+            // Docked Bottom Bar: NEVER overlaps Player, DJ, or Library on any iPhone size
+            VStack(spacing: 6) {
                 if selectedTab == .library {
                     miniPlayerBar
                         .padding(.horizontal, 12)
@@ -126,9 +128,11 @@ struct ContentView: View {
                 }
 
                 floatingTabBar
-                    .padding(.horizontal, 36)
-                    .padding(.bottom, 2)
+                    .padding(.horizontal, 26)
+                    .padding(.bottom, 4)
             }
+            .padding(.top, 6)
+            .background(Color(red: 0.03, green: 0.035, blue: 0.055).ignoresSafeArea(edges: .bottom))
         }
         .sheet(item: $libraryTargetDeck) { targetDeck in
             TrackLibraryView(
@@ -343,7 +347,7 @@ struct ContentView: View {
                             MixerStripView(deckA: engine.deckA, deckB: engine.deckB)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.bottom, 66)
+                        .padding(.bottom, 16)
                     } else {
                         // iPhone Portrait Layout: Stacked Decks + Console Mixer
                         VStack(spacing: 10) {
@@ -364,7 +368,7 @@ struct ContentView: View {
                             )
                         }
                         .padding(.horizontal, 10)
-                        .padding(.bottom, 66)
+                        .padding(.bottom, 16)
                     }
                 }
             }

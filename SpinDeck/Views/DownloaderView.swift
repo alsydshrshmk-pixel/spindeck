@@ -9,8 +9,9 @@ private enum DownloaderMode: String, CaseIterable, Identifiable {
 }
 
 /// Native Song Search & Downloader sheet:
-/// - Search by song/artist name (shows exact official cover & info from iTunes catalog, then locates & downloads MP3).
-/// - Direct Link fallback (supports Albumaty pages and direct `.mp3` / `.m4a` links, optionally applying a chosen search track's official cover).
+/// - Parallel search across Albumaty (`search.php?q=...`) for direct MP3 download
+///   AND iTunes official catalog for exact Title/Artist/Album/600×600 Cover Art.
+/// - Direct Link fallback supporting Albumaty song pages and direct `.mp3`/`.m4a` URLs.
 struct DownloaderView: View {
     @ObservedObject var downloader: AlbumatyDownloader
     @ObservedObject var libraryStore: TrackLibraryStore
@@ -36,7 +37,6 @@ struct DownloaderView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 16) {
-                        // Segmented Mode Picker: Search by Name vs Direct Link
                         Picker("Mode", selection: $mode) {
                             ForEach(DownloaderMode.allCases) { m in
                                 Text(m.rawValue).tag(m)
@@ -45,7 +45,6 @@ struct DownloaderView: View {
                         .pickerStyle(.segmented)
                         .padding(.top, 4)
 
-                        // Active Download / Completed / Failed Status Card
                         if downloader.phase != .idle {
                             phaseCard
                         }
@@ -56,7 +55,6 @@ struct DownloaderView: View {
                             directLinkModeSection
                         }
 
-                        // Storage Info Note
                         HStack(spacing: 10) {
                             Image(systemName: "folder.fill")
                                 .foregroundColor(.cyan.opacity(0.8))
@@ -95,7 +93,7 @@ struct DownloaderView: View {
                         .foregroundColor(.cyan)
                         .font(.system(size: 14, weight: .bold))
 
-                    TextField("Song or artist (Arabic / English)", text: $searchQuery)
+                    TextField("Song title (e.g. تملي معاك or البخت)", text: $searchQuery)
                         .font(.system(size: 14))
                         .foregroundColor(.white)
                         .autocorrectionDisabled()
@@ -107,8 +105,7 @@ struct DownloaderView: View {
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""
-                            downloader.searchResults = []
-                            downloader.searchStatusMessage = nil
+                            downloader.clearSearchResults()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(.gray)
@@ -151,15 +148,30 @@ struct DownloaderView: View {
 
             if let msg = downloader.searchStatusMessage {
                 Text(msg)
-                    .font(.system(size: 12))
-                    .foregroundColor(.gray)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.70))
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 8)
             }
 
+            // Section 1: Guaranteed direct Albumaty MP3 downloads
+            if !downloader.albumatyResults.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("DIRECT MP3 — ALBUMATY (\(downloader.albumatyResults.count))")
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .foregroundColor(.green.opacity(0.92))
+                        .padding(.horizontal, 4)
+
+                    ForEach(downloader.albumatyResults) { song in
+                        albumatyResultRow(song)
+                    }
+                }
+            }
+
+            // Section 2: Official iTunes catalog matches (auto-fetches Albumaty MP3 using Arabic rawQuery too!)
             if !downloader.searchResults.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("PICK THE EXACT SONG (\(downloader.searchResults.count))")
+                    Text("OFFICIAL CATALOG — WITH COVER (\(downloader.searchResults.count))")
                         .font(.system(size: 10, weight: .black, design: .monospaced))
                         .foregroundColor(.white.opacity(0.55))
                         .padding(.horizontal, 4)
@@ -168,11 +180,13 @@ struct DownloaderView: View {
                         searchResultRow(track)
                     }
                 }
-            } else if downloader.phase == .idle && !downloader.isSearching {
+            }
+
+            if downloader.albumatyResults.isEmpty && downloader.searchResults.isEmpty && downloader.phase == .idle && !downloader.isSearching {
                 VStack(alignment: .leading, spacing: 10) {
-                    stepRow(number: "1", title: "Type Song Name", subtitle: "Search Arabic or English songs without copying URLs", color: .cyan)
-                    stepRow(number: "2", title: "Confirm Official Cover", subtitle: "Pick the exact track so the name & album cover are never wrong", color: .purple)
-                    stepRow(number: "3", title: "Auto-Download & Tag", subtitle: "Downloads MP3 directly and embeds real ID3v2.3 tags", color: .green)
+                    stepRow(number: "1", title: "Type Song Title", subtitle: "For best results, search Arabic titles (e.g. تملي معاك or البخت)", color: .cyan)
+                    stepRow(number: "2", title: "One-Tap MP3 Download", subtitle: "Direct Albumaty MP3s download straight into Documents/Tracks", color: .green)
+                    stepRow(number: "3", title: "Auto Official Cover & ID3", subtitle: "Strict iTunes matching embeds real cover art & ID3v2.3 tags", color: .purple)
                 }
                 .padding(14)
                 .background(Color.white.opacity(0.045))
@@ -182,8 +196,70 @@ struct DownloaderView: View {
         }
     }
 
+    private func albumatyResultRow(_ song: AlbumatySongResult) -> some View {
+        let isThisBusy = downloader.isBusy && downloader.activeAlbumatyID == song.id
+        return HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.green.opacity(0.32), Color.cyan.opacity(0.28)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 46, height: 46)
+                Image(systemName: "music.note")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(.white)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text("Albumaty • Direct MP3 + auto cover")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.green.opacity(0.9))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                downloader.startDownload(albumatySong: song, libraryStore: libraryStore)
+            } label: {
+                if isThisBusy {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                        .tint(.black)
+                        .frame(width: 34, height: 34)
+                        .background(Color.green)
+                        .clipShape(Circle())
+                } else {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 13.5, weight: .black))
+                        .foregroundColor(.black)
+                        .frame(width: 34, height: 34)
+                        .background(Color.green)
+                        .clipShape(Circle())
+                }
+            }
+            .disabled(downloader.isBusy)
+        }
+        .padding(10)
+        .background(Color.green.opacity(0.08))
+        .cornerRadius(13)
+        .overlay(
+            RoundedRectangle(cornerRadius: 13)
+                .stroke(Color.green.opacity(0.28), lineWidth: 0.8)
+        )
+    }
+
     private func searchResultRow(_ track: SongSearchResult) -> some View {
-        let isSelectedBusy = downloader.isBusy && downloader.selectedSearchTrack?.id == track.id
+        let isSelectedBusy = downloader.isBusy && downloader.activeAlbumatyID == nil && downloader.selectedSearchTrack?.id == track.id
         return HStack(spacing: 11) {
             AsyncImage(url: track.artworkURL100 ?? track.artworkURL600) { phase in
                 switch phase {
@@ -222,7 +298,7 @@ struct DownloaderView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                downloader.startDownload(for: track, libraryStore: libraryStore)
+                downloader.startDownload(for: track, rawQuery: searchQuery, libraryStore: libraryStore)
             } label: {
                 if isSelectedBusy {
                     ProgressView()
@@ -295,7 +371,7 @@ struct DownloaderView: View {
                         .foregroundColor(.cyan)
                         .font(.system(size: 14, weight: .semibold))
 
-                    TextField("https://... or direct .mp3 link", text: $urlInput)
+                    TextField("https://www.albumaty.com/song/... or .mp3", text: $urlInput)
                         .font(.system(size: 13.5))
                         .foregroundColor(.white)
                         .keyboardType(.URL)
@@ -376,7 +452,7 @@ struct DownloaderView: View {
         case .analyzing:
             statusProgressCard(
                 title: "Finding Audio Stream...",
-                subtitle: downloader.selectedSearchTrack.map { "Matching \"\($0.artist) – \($0.title)\"" } ?? "Analyzing link...",
+                subtitle: downloader.selectedSearchTrack.map { "Matching \"\($0.artist) – \($0.title)\"" } ?? "Fetching direct MP3 link...",
                 tint: .cyan,
                 progress: nil
             )

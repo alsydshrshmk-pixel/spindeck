@@ -108,7 +108,7 @@ struct PlayerView: View {
                     // Secondary Apple Music Utility Row (Shuffle / Repeat / FX & AI / Queue)
                     utilityRow
                         .padding(.horizontal, 26)
-                        .padding(.bottom, isCompactHeight ? 58 : 66)
+                        .padding(.bottom, isCompactHeight ? 12 : 18)
                 }
             }
         }
