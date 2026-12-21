@@ -140,27 +140,40 @@ struct DeckView: View {
                     Slider(value: $deck.playbackRate, in: 0.80...1.20)
                         .tint(deck.id.accentColor)
 
-                    HStack(spacing: 6) {
-                        Button("RESET") {
+                    HStack(spacing: 4) {
+                        Button("-4B") {
                             lightHaptic()
-                            deck.playbackRate = 1.0
+                            let step = (60.0 / max(40.0, deck.track?.bpm ?? 120.0)) * 4.0
+                            deck.seek(to: deck.currentTime - step)
                         }
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 7)
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 5)
                         .background(Color.white.opacity(0.09))
                         .foregroundColor(.white)
                         .cornerRadius(5)
 
-                        Button(deck.isKeyLockEnabled ? "KEY ON" : "KEY OFF") {
+                        Button("0%") {
                             lightHaptic()
-                            deck.isKeyLockEnabled.toggle()
+                            deck.playbackRate = 1.0
                         }
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 7)
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 5)
-                        .background(deck.isKeyLockEnabled ? deck.id.accentColor.opacity(0.28) : Color.white.opacity(0.09))
-                        .foregroundColor(deck.isKeyLockEnabled ? deck.id.accentColor : .gray)
+                        .background(deck.id.accentColor.opacity(0.24))
+                        .foregroundColor(deck.id.accentColor)
+                        .cornerRadius(5)
+
+                        Button("+4B") {
+                            lightHaptic()
+                            let step = (60.0 / max(40.0, deck.track?.bpm ?? 120.0)) * 4.0
+                            deck.seek(to: deck.currentTime + step)
+                        }
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.09))
+                        .foregroundColor(.white)
                         .cornerRadius(5)
                     }
                 }
@@ -306,6 +319,9 @@ struct DeckView: View {
                     }
                 }
             }
+
+            // AI / Live Vocal & Music Separation (Neural Mix)
+            StemMixerView(deck: deck)
 
             // Instant djay-style Post-Fader FX Pads Row
             HStack(spacing: 6) {

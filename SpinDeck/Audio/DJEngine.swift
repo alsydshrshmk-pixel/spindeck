@@ -56,9 +56,10 @@ final class DJEngine: ObservableObject {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)
         engine.connect(mainMixer, to: engine.outputNode, format: format)
 
-        // Explicit buses avoid any bus collisions between dry, echo, and reverb returns across both decks
-        deckA.attach(to: engine, mainMixer: mainMixer, dryBus: 0, echoBus: 1, reverbBus: 2)
-        deckB.attach(to: engine, mainMixer: mainMixer, dryBus: 3, echoBus: 4, reverbBus: 5)
+        // Rock-solid linear graph: DeckA/B AVAudioSourceNode -> mainMixer -> outputNode
+        // Post-fader EQ, Reverb, Echo, and AI Stems run sample-accurately inside each DeckRenderCore.
+        deckA.attach(to: engine, mainMixer: mainMixer)
+        deckB.attach(to: engine, mainMixer: mainMixer)
 
         mainMixer.outputVolume = masterVolume
         updateMixVolumes()
@@ -143,9 +144,9 @@ final class DJEngine: ObservableObject {
     }
 
     private func updateMixVolumes() {
-        // Equal-power crossfade curve applied to channelFaderMixer (PRE-send so FX tails are truly post-fader!)
-        deckA.channelFaderMixer.outputVolume = deckA.channelVolume * crossfadeGain(for: .a)
-        deckB.channelFaderMixer.outputVolume = deckB.channelVolume * crossfadeGain(for: .b)
+        // Equal-power crossfade curve passed into DeckRenderCore (post-fader sends keep FX tails ringing!)
+        deckA.setChannelGain(deckA.channelVolume * crossfadeGain(for: .a))
+        deckB.setChannelGain(deckB.channelVolume * crossfadeGain(for: .b))
     }
 
     func syncDeck(_ source: DeckID, to target: DeckID) {

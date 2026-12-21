@@ -1,0 +1,484 @@
+import Foundation
+
+// MARK: - Memory-Mapped / Planar Stereo Track Storage
+
+final class RawStereoTrack: @unchecked Sendable {
+    let frameCount: Int
+    let sampleRate: Double
+    private let backingDataL: Data?
+    private let backingDataR: Data?
+    private let ownedArrayL: [Float]?
+    private let ownedArrayR: [Float]?
+
+    init(left: [Float], right: [Float], sampleRate: Double = 44100.0) {
+        let count = min(left.count, right.count)
+        self.frameCount = count
+        self.sampleRate = sampleRate
+        self.backingDataL = nil
+        self.backingDataR = nil
+        self.ownedArrayL = left
+        self.ownedArrayR = right
+    }
+
+    init?(leftURL: URL, rightURL: URL, sampleRate: Double = 44100.0) {
+        guard let dataL = try? Data(contentsOf: leftURL, options: .mappedIfSafe),
+              let dataR = try? Data(contentsOf: rightURL, options: .mappedIfSafe) else {
+            return nil
+        }
+        let framesL = dataL.count / MemoryLayout<Float>.size
+        let framesR = dataR.count / MemoryLayout<Float>.size
+        let count = min(framesL, framesR)
+        guard count > 0 else { return nil }
+        self.frameCount = count
+        self.sampleRate = sampleRate
+        self.backingDataL = dataL
+        self.backingDataR = dataR
+        self.ownedArrayL = nil
+        self.ownedArrayR = nil
+    }
+
+    @inline(__always)
+    func sample(at index: Int) -> (Float, Float) {
+        guard index >= 0 && index < frameCount else { return (0, 0) }
+        if let arrL = ownedArrayL, let arrR = ownedArrayR {
+            return (arrL[index], arrR[index])
+        }
+        if let dL = backingDataL, let dR = backingDataR {
+            let offset = index * MemoryLayout<Float>.size
+            let l: Float = dL.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Float.self) }
+            let r: Float = dR.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Float.self) }
+            return (l, r)
+        }
+        return (0, 0)
+    }
+
+    @inline(__always)
+    func sampleInterpolated(at position: Double) -> (Float, Float) {
+        if position < 0 || position >= Double(frameCount - 1) {
+            return (0, 0)
+        }
+        let i0 = Int(position)
+        let frac = Float(position - Double(i0))
+        let s0 = sample(at: i0)
+        let s1 = sample(at: i0 + 1)
+        return (
+            s0.0 + (s1.0 - s0.0) * frac,
+            s0.1 + (s1.1 - s0.1) * frac
+        )
+    }
+
+    /// Reads full planar Float32 arrays (used by CoreML stem separator).
+    func readPlanarArrays() -> ([Float], [Float]) {
+        if let arrL = ownedArrayL, let arrR = ownedArrayR {
+            return (arrL, arrR)
+        }
+        var outL = [Float](repeating: 0, count: frameCount)
+        var outR = [Float](repeating: 0, count: frameCount)
+        if let dL = backingDataL, let dR = backingDataR {
+            let byteCount = frameCount * MemoryLayout<Float>.size
+            outL.withUnsafeMutableBytes { dst in
+                dL.copyBytes(to: dst.bindMemory(to: UInt8.self), count: min(byteCount, dL.count))
+            }
+            outR.withUnsafeMutableBytes { dst in
+                dR.copyBytes(to: dst.bindMemory(to: UInt8.self), count: min(byteCount, dR.count))
+            }
+        }
+        return (outL, outR)
+    }
+}
+
+// MARK: - Direct Form II Transposed Biquad Filter
+
+struct BiquadFilter {
+    private var b0: Float = 1, b1: Float = 0, b2: Float = 0
+    private var a1: Float = 0, a2: Float = 0
+    private var z1L: Float = 0, z2L: Float = 0
+    private var z1R: Float = 0, z2R: Float = 0
+    var bypassed: Bool = false
+
+    mutating func reset() {
+        z1L = 0; z2L = 0
+        z1R = 0; z2R = 0
+    }
+
+    mutating func setIdentity() {
+        b0 = 1; b1 = 0; b2 = 0; a1 = 0; a2 = 0
+        bypassed = true
+    }
+
+    mutating func configureHighPass(cutoffHz: Float, sampleRate: Float, q: Float = 0.7071) {
+        let fc = max(20.0, min(sampleRate * 0.46, cutoffHz))
+        let w0 = 2.0 * Float.pi * fc / sampleRate
+        let cosW = cos(w0)
+        let sinW = sin(w0)
+        let alpha = sinW / (2.0 * q)
+        let a0 = 1.0 + alpha
+        b0 = ((1.0 + cosW) * 0.5) / a0
+        b1 = (-(1.0 + cosW)) / a0
+        b2 = ((1.0 + cosW) * 0.5) / a0
+        a1 = (-2.0 * cosW) / a0
+        a2 = (1.0 - alpha) / a0
+        bypassed = false
+    }
+
+    mutating func configureLowPass(cutoffHz: Float, sampleRate: Float, q: Float = 0.7071) {
+        let fc = max(40.0, min(sampleRate * 0.48, cutoffHz))
+        let w0 = 2.0 * Float.pi * fc / sampleRate
+        let cosW = cos(w0)
+        let sinW = sin(w0)
+        let alpha = sinW / (2.0 * q)
+        let a0 = 1.0 + alpha
+        b0 = ((1.0 - cosW) * 0.5) / a0
+        b1 = (1.0 - cosW) / a0
+        b2 = ((1.0 - cosW) * 0.5) / a0
+        a1 = (-2.0 * cosW) / a0
+        a2 = (1.0 - alpha) / a0
+        bypassed = false
+    }
+
+    mutating func configureLowShelf(freqHz: Float, gainDB: Float, sampleRate: Float, slope: Float = 0.85) {
+        if abs(gainDB) < 0.05 { setIdentity(); return }
+        let A = pow(10.0, gainDB / 40.0)
+        let w0 = 2.0 * Float.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let sinW = sin(w0)
+        let alpha = sinW * 0.5 * sqrt(max(0.01, (A + 1.0 / A) * (1.0 / slope - 1.0) + 2.0))
+        let twoSqrtAAlpha = 2.0 * sqrt(A) * alpha
+        let a0 = (A + 1.0) + (A - 1.0) * cosW + twoSqrtAAlpha
+        b0 = (A * ((A + 1.0) - (A - 1.0) * cosW + twoSqrtAAlpha)) / a0
+        b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * cosW)) / a0
+        b2 = (A * ((A + 1.0) - (A - 1.0) * cosW - twoSqrtAAlpha)) / a0
+        a1 = (-2.0 * ((A - 1.0) + (A + 1.0) * cosW)) / a0
+        a2 = ((A + 1.0) + (A - 1.0) * cosW - twoSqrtAAlpha) / a0
+        bypassed = false
+    }
+
+    mutating func configureHighShelf(freqHz: Float, gainDB: Float, sampleRate: Float, slope: Float = 0.85) {
+        if abs(gainDB) < 0.05 { setIdentity(); return }
+        let A = pow(10.0, gainDB / 40.0)
+        let w0 = 2.0 * Float.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let sinW = sin(w0)
+        let alpha = sinW * 0.5 * sqrt(max(0.01, (A + 1.0 / A) * (1.0 / slope - 1.0) + 2.0))
+        let twoSqrtAAlpha = 2.0 * sqrt(A) * alpha
+        let a0 = (A + 1.0) - (A - 1.0) * cosW + twoSqrtAAlpha
+        b0 = (A * ((A + 1.0) + (A - 1.0) * cosW + twoSqrtAAlpha)) / a0
+        b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cosW)) / a0
+        b2 = (A * ((A + 1.0) + (A - 1.0) * cosW - twoSqrtAAlpha)) / a0
+        a1 = (2.0 * ((A - 1.0) - (A + 1.0) * cosW)) / a0
+        a2 = ((A + 1.0) - (A - 1.0) * cosW - twoSqrtAAlpha) / a0
+        bypassed = false
+    }
+
+    mutating func configurePeaking(freqHz: Float, gainDB: Float, q: Float, sampleRate: Float) {
+        if abs(gainDB) < 0.05 { setIdentity(); return }
+        let A = pow(10.0, gainDB / 40.0)
+        let w0 = 2.0 * Float.pi * freqHz / sampleRate
+        let cosW = cos(w0)
+        let sinW = sin(w0)
+        let alpha = sinW / (2.0 * q)
+        let a0 = 1.0 + alpha / A
+        b0 = (1.0 + alpha * A) / a0
+        b1 = (-2.0 * cosW) / a0
+        b2 = (1.0 - alpha * A) / a0
+        a1 = (-2.0 * cosW) / a0
+        a2 = (1.0 - alpha / A) / a0
+        bypassed = false
+    }
+
+    @inline(__always)
+    mutating func process(left: Float, right: Float) -> (Float, Float) {
+        if bypassed { return (left, right) }
+        let outL = b0 * left + z1L
+        z1L = b1 * left - a1 * outL + z2L
+        z2L = b2 * left - a2 * outL
+
+        let outR = b0 * right + z1R
+        z1R = b1 * right - a1 * outR + z2R
+        z2R = b2 * right - a2 * outR
+        return (outL, outR)
+    }
+}
+
+// MARK: - Damped Comb & Schroeder All-Pass (Pre-allocated Ring Buffers)
+
+private final class CombLine {
+    let buffer: UnsafeMutablePointer<Float>
+    let size: Int
+    var index: Int = 0
+    var filterStore: Float = 0
+    var feedback: Float = 0.85
+    var damping: Float = 0.32
+
+    init(size: Int) {
+        self.size = max(16, size)
+        self.buffer = .allocate(capacity: self.size)
+        self.buffer.initialize(repeating: 0, count: self.size)
+    }
+
+    deinit {
+        buffer.deallocate()
+    }
+
+    func reset() {
+        buffer.initialize(repeating: 0, count: size)
+        index = 0
+        filterStore = 0
+    }
+
+    @inline(__always)
+    func process(_ input: Float) -> Float {
+        let output = buffer[index]
+        filterStore = output * (1.0 - damping) + filterStore * damping
+        var writeVal = input + filterStore * feedback
+        // Guard against denormals / NaN
+        if abs(writeVal) < 1e-18 || !writeVal.isFinite { writeVal = 0 }
+        buffer[index] = writeVal
+        index += 1
+        if index >= size { index = 0 }
+        return output
+    }
+}
+
+private final class AllPassLine {
+    let buffer: UnsafeMutablePointer<Float>
+    let size: Int
+    var index: Int = 0
+    let feedback: Float = 0.52
+
+    init(size: Int) {
+        self.size = max(8, size)
+        self.buffer = .allocate(capacity: self.size)
+        self.buffer.initialize(repeating: 0, count: self.size)
+    }
+
+    deinit {
+        buffer.deallocate()
+    }
+
+    func reset() {
+        buffer.initialize(repeating: 0, count: size)
+        index = 0
+    }
+
+    @inline(__always)
+    func process(_ input: Float) -> Float {
+        let bufOut = buffer[index]
+        var writeVal = input + bufOut * feedback
+        if abs(writeVal) < 1e-18 || !writeVal.isFinite { writeVal = 0 }
+        buffer[index] = writeVal
+        index += 1
+        if index >= size { index = 0 }
+        // True unity-gain Schroeder all-pass: H(z) = (-g + z^-D) / (1 - g z^-D)
+        return bufOut - feedback * input
+    }
+}
+
+// MARK: - Studio Stereo Hall / Cathedral Reverb (Wet-Path-Only HPF ~250Hz + LPF ~7-9kHz)
+
+final class StereoHallReverb {
+    private let sampleRate: Float
+    private let preDelayBufferL: UnsafeMutablePointer<Float>
+    private let preDelayBufferR: UnsafeMutablePointer<Float>
+    private let preDelayCapacity: Int
+    private var preDelayWriteIdx: Int = 0
+    private var preDelaySamples: Int = 1200
+
+    private let combsL: [CombLine]
+    private let combsR: [CombLine]
+    private let allPassesL: [AllPassLine]
+    private let allPassesR: [AllPassLine]
+
+    private var wetHPF = BiquadFilter()
+    private var wetLPF = BiquadFilter()
+    private var lastLowCut: Float = -1
+    private var lastHighCut: Float = -1
+    private var lastRT60: Float = -1
+    private var lastDamping: Float = -1
+    private var tankGain: Float = 0.48
+
+    init(sampleRate: Double = 44100.0) {
+        let sr = Float(sampleRate)
+        self.sampleRate = sr
+        let scale = sr / 44100.0
+
+        self.preDelayCapacity = max(256, Int(sr * 0.12)) // up to 120 ms
+        self.preDelayBufferL = .allocate(capacity: preDelayCapacity)
+        self.preDelayBufferR = .allocate(capacity: preDelayCapacity)
+        self.preDelayBufferL.initialize(repeating: 0, count: preDelayCapacity)
+        self.preDelayBufferR.initialize(repeating: 0, count: preDelayCapacity)
+
+        // Classic Freeverb-Pro prime-like tunings scaled for lush stereo width (23-sample spread)
+        let combTunings = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+        let allPassTunings = [556, 441, 341, 225]
+        let stereoSpread = 23
+
+        self.combsL = combTunings.map { CombLine(size: Int(Float($0) * scale)) }
+        self.combsR = combTunings.map { CombLine(size: Int(Float($0 + stereoSpread) * scale)) }
+        self.allPassesL = allPassTunings.map { AllPassLine(size: Int(Float($0) * scale)) }
+        self.allPassesR = allPassTunings.map { AllPassLine(size: Int(Float($0 + stereoSpread) * scale)) }
+
+        updateParameters(rt60: 3.2, damping: 0.34, preDelaySec: 0.028, lowCutHz: 250, highCutHz: 7800, gainDB: -1.5)
+    }
+
+    deinit {
+        preDelayBufferL.deallocate()
+        preDelayBufferR.deallocate()
+    }
+
+    func reset() {
+        preDelayBufferL.initialize(repeating: 0, count: preDelayCapacity)
+        preDelayBufferR.initialize(repeating: 0, count: preDelayCapacity)
+        preDelayWriteIdx = 0
+        wetHPF.reset()
+        wetLPF.reset()
+        for c in combsL { c.reset() }
+        for c in combsR { c.reset() }
+        for a in allPassesL { a.reset() }
+        for a in allPassesR { a.reset() }
+    }
+
+    func updateParameters(
+        rt60: Float,
+        damping: Float,
+        preDelaySec: Float,
+        lowCutHz: Float,
+        highCutHz: Float,
+        gainDB: Float
+    ) {
+        let clampedPre = max(0.001, min(0.10, preDelaySec))
+        preDelaySamples = min(preDelayCapacity - 2, max(1, Int(clampedPre * sampleRate)))
+
+        if abs(rt60 - lastRT60) > 0.01 || abs(damping - lastDamping) > 0.005 {
+            lastRT60 = rt60
+            lastDamping = damping
+            let safeRT = max(0.35, min(9.0, rt60))
+            for i in 0..<combsL.count {
+                // Exact RT60 decay coefficient: g = 10^(-3 * d / sr / RT60)
+                let gL = pow(10.0, -3.0 * (Float(combsL[i].size) / sampleRate) / safeRT)
+                let gR = pow(10.0, -3.0 * (Float(combsR[i].size) / sampleRate) / safeRT)
+                combsL[i].feedback = min(0.968, max(0.30, gL))
+                combsR[i].feedback = min(0.968, max(0.30, gR))
+                combsL[i].damping = min(0.75, max(0.10, damping))
+                combsR[i].damping = min(0.75, max(0.10, damping))
+            }
+        }
+
+        if abs(lowCutHz - lastLowCut) > 1.0 {
+            lastLowCut = lowCutHz
+            wetHPF.configureHighPass(cutoffHz: lowCutHz, sampleRate: sampleRate, q: 0.7071)
+        }
+        if abs(highCutHz - lastHighCut) > 5.0 {
+            lastHighCut = highCutHz
+            wetLPF.configureLowPass(cutoffHz: highCutHz, sampleRate: sampleRate, q: 0.7071)
+        }
+
+        // Balanced return level so parallel Hall reverb is unmistakably rich at 30-70% without drowning the dry beat
+        tankGain = 0.58 * pow(10.0, gainDB / 20.0)
+    }
+
+    /// Processes a single post-fader send sample and returns the pure 100%-wet stereo reverb tail.
+    @inline(__always)
+    func process(sendLeft: Float, sendRight: Float) -> (Float, Float) {
+        // 1. Pre-delay keeps kick & vocals punchy in front of the reverb wash
+        preDelayBufferL[preDelayWriteIdx] = sendLeft
+        preDelayBufferR[preDelayWriteIdx] = sendRight
+        var readIdx = preDelayWriteIdx - preDelaySamples
+        if readIdx < 0 { readIdx += preDelayCapacity }
+        let pdL = preDelayBufferL[readIdx]
+        let pdR = preDelayBufferR[readIdx]
+        preDelayWriteIdx += 1
+        if preDelayWriteIdx >= preDelayCapacity { preDelayWriteIdx = 0 }
+
+        // 2. Band-limit WET path ONLY (~250 Hz HPF + ~7-9 kHz LPF — dry track is untouched!)
+        let hp = wetHPF.process(left: pdL, right: pdR)
+        let bp = wetLPF.process(left: hp.0, right: hp.1)
+
+        // Blend mono sum lightly into stereo inputs for natural cohesive hall field
+        let inL = (bp.0 * 0.72 + bp.1 * 0.28) * 0.16
+        let inR = (bp.1 * 0.72 + bp.0 * 0.28) * 0.16
+
+        // 3. Parallel damped comb bank
+        var accL: Float = 0
+        var accR: Float = 0
+        for i in 0..<combsL.count {
+            accL += combsL[i].process(inL)
+            accR += combsR[i].process(inR)
+        }
+
+        // 4. Series Schroeder all-pass diffusers for velvety tail smoothness
+        var diffL = accL
+        var diffR = accR
+        for i in 0..<allPassesL.count {
+            diffL = allPassesL[i].process(diffL)
+            diffR = allPassesR[i].process(diffR)
+        }
+
+        // 5. Gentle stereo width cross-mix
+        let outL = (diffL * 0.88 + diffR * 0.12) * tankGain
+        let outR = (diffR * 0.88 + diffL * 0.12) * tankGain
+        return (outL, outR)
+    }
+}
+
+// MARK: - Post-Fader Warm BPM-Synced Stereo Echo Delay
+
+final class StereoEchoDelay {
+    private let bufferL: UnsafeMutablePointer<Float>
+    private let bufferR: UnsafeMutablePointer<Float>
+    private let capacity: Int
+    private var writeIdx: Int = 0
+    private var dampL: Float = 0
+    private var dampR: Float = 0
+    private let sampleRate: Float
+
+    init(sampleRate: Double = 44100.0) {
+        self.sampleRate = Float(sampleRate)
+        self.capacity = max(1024, Int(sampleRate * 2.2)) // up to 2.2s delay
+        self.bufferL = .allocate(capacity: capacity)
+        self.bufferR = .allocate(capacity: capacity)
+        self.bufferL.initialize(repeating: 0, count: capacity)
+        self.bufferR.initialize(repeating: 0, count: capacity)
+    }
+
+    deinit {
+        bufferL.deallocate()
+        bufferR.deallocate()
+    }
+
+    func reset() {
+        bufferL.initialize(repeating: 0, count: capacity)
+        bufferR.initialize(repeating: 0, count: capacity)
+        writeIdx = 0
+        dampL = 0
+        dampR = 0
+    }
+
+    @inline(__always)
+    func process(sendLeft: Float, sendRight: Float, delaySeconds: Float, feedback: Float) -> (Float, Float) {
+        let dSamples = min(capacity - 4, max(64, Int(delaySeconds * sampleRate)))
+        var readIdx = writeIdx - dSamples
+        if readIdx < 0 { readIdx += capacity }
+
+        let delayedL = bufferL[readIdx]
+        let delayedR = bufferR[readIdx]
+
+        // Warm low-pass damping inside echo feedback loop (~5.5 kHz character)
+        dampL = dampL * 0.42 + delayedL * 0.58
+        dampR = dampR * 0.42 + delayedR * 0.58
+
+        let fb = min(0.84, max(0.0, feedback))
+        // Subtle stereo ping-pong warmth
+        var nextL = sendLeft + (dampL * 0.85 + dampR * 0.15) * fb
+        var nextR = sendRight + (dampR * 0.85 + dampL * 0.15) * fb
+        if abs(nextL) < 1e-18 || !nextL.isFinite { nextL = 0 }
+        if abs(nextR) < 1e-18 || !nextR.isFinite { nextR = 0 }
+
+        bufferL[writeIdx] = nextL
+        bufferR[writeIdx] = nextR
+        writeIdx += 1
+        if writeIdx >= capacity { writeIdx = 0 }
+
+        return (dampL, dampR)
+    }
+}

@@ -18,6 +18,19 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Download UVR MDX-Net CoreML Model (~15 MB, MIT)
+        run: |
+          set -e
+          PKG_DIR="models/UVR_MDXNET_9482.mlpackage"
+          mkdir -p "$PKG_DIR/Data/com.apple.CoreML/weights"
+          BASE_URL="https://huggingface.co/gyoom/UVR-MDX-CoreML/resolve/main/UVR_MDXNET_9482.mlpackage"
+          curl -fL --retry 3 "$BASE_URL/Manifest.json" -o "$PKG_DIR/Manifest.json"
+          curl -fL --retry 3 "$BASE_URL/Data/com.apple.CoreML/model.mlmodel" -o "$PKG_DIR/Data/com.apple.CoreML/model.mlmodel"
+          curl -fL --retry 3 "$BASE_URL/Data/com.apple.CoreML/weights/weight.bin" -o "$PKG_DIR/Data/com.apple.CoreML/weights/weight.bin"
+          WEIGHT_SIZE=$(wc -c < "$PKG_DIR/Data/com.apple.CoreML/weights/weight.bin")
+          echo "Downloaded weight.bin: $WEIGHT_SIZE bytes"
+          test "$WEIGHT_SIZE" -gt 10000000
+
       - name: Generate Xcode project
         run: xcodegen generate
 
@@ -33,11 +46,21 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Compile CoreML Model into App Bundle
+        run: |
+          set -e
+          APP_DIR="build/Build/Products/Release-iphoneos/SpinDeck.app"
+          xcrun coremlcompiler compile "models/UVR_MDXNET_9482.mlpackage" "$APP_DIR"
+          ls -lh "$APP_DIR"
+          ls -lh "$APP_DIR/UVR_MDXNET_9482.mlmodelc"
+
       - name: Package IPA
         run: |
+          set -e
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/SpinDeck.app Payload/
           zip -r SpinDeck.ipa Payload
+          ls -lh SpinDeck.ipa
 
       - name: Upload SpinDeck.ipa Artifact
         uses: actions/upload-artifact@v4

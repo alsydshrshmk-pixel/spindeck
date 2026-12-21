@@ -111,15 +111,27 @@ enum ReverbPresetOption: String, CaseIterable, Identifiable {
         }
     }
 
+    /// High-frequency damping inside the reverb feedback loop (higher = warmer, less metallic).
+    var damping: Float {
+        switch self {
+        case .hall: return 0.36
+        case .cathedral: return 0.30
+        case .plate: return 0.25
+        case .chamber: return 0.42
+        case .arena: return 0.38
+        case .room: return 0.45
+        }
+    }
+
     /// Trim gain (dB) on the 100%-wet reverb tank so parallel return balances naturally.
     var tankGainDB: Float {
         switch self {
-        case .hall: return -1.5
-        case .cathedral: return -2.0
-        case .plate: return -1.0
-        case .chamber: return -1.0
-        case .arena: return -1.5
-        case .room: return -0.5
+        case .hall: return 0.0
+        case .cathedral: return -0.5
+        case .plate: return 0.5
+        case .chamber: return 0.0
+        case .arena: return 0.0
+        case .room: return 1.0
         }
     }
 }
