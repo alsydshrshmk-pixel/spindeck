@@ -18,18 +18,21 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Download UVR MDX-Net CoreML Model (~15 MB, MIT)
+      - name: Download Dual UVR MDX-Net CoreML Models (Voc_FT + Inst_HQ_3, MIT)
         run: |
           set -e
-          PKG_DIR="models/UVR_MDXNET_9482.mlpackage"
-          mkdir -p "$PKG_DIR/Data/com.apple.CoreML/weights"
-          BASE_URL="https://huggingface.co/gyoom/UVR-MDX-CoreML/resolve/main/UVR_MDXNET_9482.mlpackage"
-          curl -fL --retry 3 "$BASE_URL/Manifest.json" -o "$PKG_DIR/Manifest.json"
-          curl -fL --retry 3 "$BASE_URL/Data/com.apple.CoreML/model.mlmodel" -o "$PKG_DIR/Data/com.apple.CoreML/model.mlmodel"
-          curl -fL --retry 3 "$BASE_URL/Data/com.apple.CoreML/weights/weight.bin" -o "$PKG_DIR/Data/com.apple.CoreML/weights/weight.bin"
-          WEIGHT_SIZE=$(wc -c < "$PKG_DIR/Data/com.apple.CoreML/weights/weight.bin")
-          echo "Downloaded weight.bin: $WEIGHT_SIZE bytes"
-          test "$WEIGHT_SIZE" -gt 10000000
+          for MODEL in "UVR-MDX-NET-Voc_FT" "UVR-MDX-NET-Inst_HQ_3"; do
+            PKG_DIR="models/${MODEL}.mlpackage"
+            mkdir -p "$PKG_DIR/Data/com.apple.CoreML/weights"
+            BASE_URL="https://huggingface.co/gyoom/UVR-MDX-CoreML/resolve/main/${MODEL}.mlpackage"
+            echo "Downloading ${MODEL}..."
+            curl -fL --retry 3 "$BASE_URL/Manifest.json" -o "$PKG_DIR/Manifest.json"
+            curl -fL --retry 3 "$BASE_URL/Data/com.apple.CoreML/model.mlmodel" -o "$PKG_DIR/Data/com.apple.CoreML/model.mlmodel"
+            curl -fL --retry 3 "$BASE_URL/Data/com.apple.CoreML/weights/weight.bin" -o "$PKG_DIR/Data/com.apple.CoreML/weights/weight.bin"
+            WEIGHT_SIZE=$(wc -c < "$PKG_DIR/Data/com.apple.CoreML/weights/weight.bin")
+            echo "${MODEL} weight.bin: ${WEIGHT_SIZE} bytes"
+            test "$WEIGHT_SIZE" -gt 25000000
+          done
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -46,13 +49,16 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Compile CoreML Model into App Bundle
+      - name: Compile Both CoreML Models into App Bundle
         run: |
           set -e
           APP_DIR="build/Build/Products/Release-iphoneos/SpinDeck.app"
-          xcrun coremlcompiler compile "models/UVR_MDXNET_9482.mlpackage" "$APP_DIR"
-          ls -lh "$APP_DIR"
-          ls -lh "$APP_DIR/UVR_MDXNET_9482.mlmodelc"
+          for MODEL in "UVR-MDX-NET-Voc_FT" "UVR-MDX-NET-Inst_HQ_3"; do
+            echo "Compiling ${MODEL}.mlpackage..."
+            xcrun coremlcompiler compile "models/${MODEL}.mlpackage" "$APP_DIR"
+            ls -lh "$APP_DIR/${MODEL}.mlmodelc"
+          done
+          du -sh "$APP_DIR"
 
       - name: Package IPA
         run: |

@@ -200,18 +200,23 @@ struct BiquadFilter {
     }
 }
 
-// MARK: - Damped Comb & Schroeder All-Pass (Pre-allocated Ring Buffers)
+// MARK: - Damped Modulated Comb & Schroeder All-Pass (Pre-allocated Ring Buffers)
 
 private final class CombLine {
     let buffer: UnsafeMutablePointer<Float>
     let size: Int
-    var index: Int = 0
+    let maxDelay: Float
+    var writeIndex: Int = 0
     var filterStore: Float = 0
     var feedback: Float = 0.85
-    var damping: Float = 0.32
+    var damping: Float = 0.34
+    let modDepth: Float
 
-    init(size: Int) {
-        self.size = max(16, size)
+    init(size: Int, modDepth: Float = 0.0) {
+        self.modDepth = max(0, modDepth)
+        let extra = Int(ceil(self.modDepth)) + 4
+        self.size = max(32, size + extra)
+        self.maxDelay = Float(size)
         self.buffer = .allocate(capacity: self.size)
         self.buffer.initialize(repeating: 0, count: self.size)
     }
@@ -222,20 +227,34 @@ private final class CombLine {
 
     func reset() {
         buffer.initialize(repeating: 0, count: size)
-        index = 0
+        writeIndex = 0
         filterStore = 0
     }
 
     @inline(__always)
-    func process(_ input: Float) -> Float {
-        let output = buffer[index]
+    func process(_ input: Float, lfo: Float) -> Float {
+        let output: Float
+        if modDepth > 0.01 {
+            // Smooth fractional read pointer (Valhalla / Lexicon style shimmer modulation)
+            var readPos = Float(writeIndex) - (maxDelay + lfo * modDepth)
+            while readPos < 0 { readPos += Float(size) }
+            while readPos >= Float(size) { readPos -= Float(size) }
+            let i0 = Int(readPos)
+            let i1 = (i0 + 1 >= size) ? 0 : (i0 + 1)
+            let frac = readPos - Float(i0)
+            output = buffer[i0] + (buffer[i1] - buffer[i0]) * frac
+        } else {
+            var readIdx = writeIndex - Int(maxDelay)
+            if readIdx < 0 { readIdx += size }
+            output = buffer[readIdx]
+        }
+
         filterStore = output * (1.0 - damping) + filterStore * damping
         var writeVal = input + filterStore * feedback
-        // Guard against denormals / NaN
         if abs(writeVal) < 1e-18 || !writeVal.isFinite { writeVal = 0 }
-        buffer[index] = writeVal
-        index += 1
-        if index >= size { index = 0 }
+        buffer[writeIndex] = writeVal
+        writeIndex += 1
+        if writeIndex >= size { writeIndex = 0 }
         return output
     }
 }
@@ -244,7 +263,7 @@ private final class AllPassLine {
     let buffer: UnsafeMutablePointer<Float>
     let size: Int
     var index: Int = 0
-    let feedback: Float = 0.52
+    let feedback: Float = 0.54
 
     init(size: Int) {
         self.size = max(8, size)
@@ -274,7 +293,7 @@ private final class AllPassLine {
     }
 }
 
-// MARK: - Studio Stereo Hall / Cathedral Reverb (Wet-Path-Only HPF ~250Hz + LPF ~7-9kHz)
+// MARK: - Studio Modulated Stereo Hall / Cathedral Reverb (Early Reflections + Wet HPF/LPF + Soft Ducking)
 
 final class StereoHallReverb {
     private let sampleRate: Float
@@ -284,10 +303,28 @@ final class StereoHallReverb {
     private var preDelayWriteIdx: Int = 0
     private var preDelaySamples: Int = 1200
 
+    // Early reflections stereo taps (ms -> asymmetric samples)
+    private let erBufferL: UnsafeMutablePointer<Float>
+    private let erBufferR: UnsafeMutablePointer<Float>
+    private let erCapacity: Int
+    private var erWriteIdx: Int = 0
+    private let erTaps: [(samples: Int, gainL: Float, gainR: Float)]
+
     private let combsL: [CombLine]
     private let combsR: [CombLine]
     private let allPassesL: [AllPassLine]
     private let allPassesR: [AllPassLine]
+
+    // Quadrature LFO oscillators for subtle velvet chorus movement
+    private var lfoPhaseA: Float = 0.0
+    private var lfoPhaseB: Float = 0.35
+    private let lfoIncA: Float
+    private let lfoIncB: Float
+
+    // Soft sidechain ducking envelope follower (8ms attack / 240ms release)
+    private var dryEnv: Float = 0.0
+    private let duckAttack: Float
+    private let duckRelease: Float
 
     private var wetHPF = BiquadFilter()
     private var wetLPF = BiquadFilter()
@@ -295,7 +332,7 @@ final class StereoHallReverb {
     private var lastHighCut: Float = -1
     private var lastRT60: Float = -1
     private var lastDamping: Float = -1
-    private var tankGain: Float = 0.48
+    private var tankGain: Float = 0.56
 
     init(sampleRate: Double = 44100.0) {
         let sr = Float(sampleRate)
@@ -308,28 +345,59 @@ final class StereoHallReverb {
         self.preDelayBufferL.initialize(repeating: 0, count: preDelayCapacity)
         self.preDelayBufferR.initialize(repeating: 0, count: preDelayCapacity)
 
-        // Classic Freeverb-Pro prime-like tunings scaled for lush stereo width (23-sample spread)
+        self.erCapacity = max(512, Int(sr * 0.065)) // up to 65 ms early reflections
+        self.erBufferL = .allocate(capacity: erCapacity)
+        self.erBufferR = .allocate(capacity: erCapacity)
+        self.erBufferL.initialize(repeating: 0, count: erCapacity)
+        self.erBufferR.initialize(repeating: 0, count: erCapacity)
+
+        // 6 asymmetric stereo early reflection taps for instant 3D width
+        let tapSpecs: [(Float, Float, Float)] = [
+            (7.2,  0.34, 0.12),
+            (13.4, 0.10, 0.30),
+            (19.1, 0.25, 0.14),
+            (27.3, 0.12, 0.22),
+            (36.8, 0.18, 0.10),
+            (48.5, 0.08, 0.15)
+        ]
+        self.erTaps = tapSpecs.map { ms, gL, gR in
+            (samples: max(8, Int(ms * sr / 1000.0)), gainL: gL, gainR: gR)
+        }
+
+        self.lfoIncA = (2.0 * Float.pi * 0.53) / sr
+        self.lfoIncB = (2.0 * Float.pi * 0.77) / sr
+        self.duckAttack = 1.0 - exp(-1.0 / (sr * 0.008))   // 8 ms
+        self.duckRelease = 1.0 - exp(-1.0 / (sr * 0.240))  // 240 ms
+
+        // Classic Freeverb-Pro prime-like tunings with subtle LFO modulation on longer combs
         let combTunings = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+        let modDepths: [Float] = [3.5, 5.0, 6.5, 8.0, 9.5, 11.0, 13.0, 15.0]
         let allPassTunings = [556, 441, 341, 225]
         let stereoSpread = 23
 
-        self.combsL = combTunings.map { CombLine(size: Int(Float($0) * scale)) }
-        self.combsR = combTunings.map { CombLine(size: Int(Float($0 + stereoSpread) * scale)) }
+        self.combsL = zip(combTunings, modDepths).map { CombLine(size: Int(Float($0) * scale), modDepth: $1 * scale) }
+        self.combsR = zip(combTunings, modDepths).map { CombLine(size: Int(Float($0 + stereoSpread) * scale), modDepth: $1 * scale) }
         self.allPassesL = allPassTunings.map { AllPassLine(size: Int(Float($0) * scale)) }
         self.allPassesR = allPassTunings.map { AllPassLine(size: Int(Float($0 + stereoSpread) * scale)) }
 
-        updateParameters(rt60: 3.2, damping: 0.34, preDelaySec: 0.028, lowCutHz: 250, highCutHz: 7800, gainDB: -1.5)
+        updateParameters(rt60: 3.2, damping: 0.36, preDelaySec: 0.028, lowCutHz: 250, highCutHz: 7800, gainDB: 0.0)
     }
 
     deinit {
         preDelayBufferL.deallocate()
         preDelayBufferR.deallocate()
+        erBufferL.deallocate()
+        erBufferR.deallocate()
     }
 
     func reset() {
         preDelayBufferL.initialize(repeating: 0, count: preDelayCapacity)
         preDelayBufferR.initialize(repeating: 0, count: preDelayCapacity)
         preDelayWriteIdx = 0
+        erBufferL.initialize(repeating: 0, count: erCapacity)
+        erBufferR.initialize(repeating: 0, count: erCapacity)
+        erWriteIdx = 0
+        dryEnv = 0
         wetHPF.reset()
         wetLPF.reset()
         for c in combsL { c.reset() }
@@ -354,9 +422,8 @@ final class StereoHallReverb {
             lastDamping = damping
             let safeRT = max(0.35, min(9.0, rt60))
             for i in 0..<combsL.count {
-                // Exact RT60 decay coefficient: g = 10^(-3 * d / sr / RT60)
-                let gL = pow(10.0, -3.0 * (Float(combsL[i].size) / sampleRate) / safeRT)
-                let gR = pow(10.0, -3.0 * (Float(combsR[i].size) / sampleRate) / safeRT)
+                let gL = pow(10.0, -3.0 * (Float(combsL[i].maxDelay) / sampleRate) / safeRT)
+                let gR = pow(10.0, -3.0 * (Float(combsR[i].maxDelay) / sampleRate) / safeRT)
                 combsL[i].feedback = min(0.968, max(0.30, gL))
                 combsR[i].feedback = min(0.968, max(0.30, gR))
                 combsL[i].damping = min(0.75, max(0.10, damping))
@@ -373,14 +440,29 @@ final class StereoHallReverb {
             wetLPF.configureLowPass(cutoffHz: highCutHz, sampleRate: sampleRate, q: 0.7071)
         }
 
-        // Balanced return level so parallel Hall reverb is unmistakably rich at 30-70% without drowning the dry beat
-        tankGain = 0.58 * pow(10.0, gainDB / 20.0)
+        tankGain = 0.56 * pow(10.0, gainDB / 20.0)
     }
 
-    /// Processes a single post-fader send sample and returns the pure 100%-wet stereo reverb tail.
+    /// Processes a post-fader send sample with early reflections, modulated comb tank,
+    /// wet-only HPF/LPF, stereo widening, and soft dry-driven ducking.
     @inline(__always)
-    func process(sendLeft: Float, sendRight: Float) -> (Float, Float) {
-        // 1. Pre-delay keeps kick & vocals punchy in front of the reverb wash
+    func process(
+        sendLeft: Float,
+        sendRight: Float,
+        dryLeft: Float,
+        dryRight: Float,
+        duckAmount: Float
+    ) -> (Float, Float) {
+        // Track dry envelope for smooth sidechain ducking (keeps kicks/vocals crystal crisp!)
+        let dryAbs = max(abs(dryLeft), abs(dryRight))
+        if dryAbs > dryEnv {
+            dryEnv += (dryAbs - dryEnv) * duckAttack
+        } else {
+            dryEnv += (dryAbs - dryEnv) * duckRelease
+        }
+        let duckAtten = max(0.35, 1.0 - min(1.0, dryEnv * 1.45) * min(1.0, max(0.0, duckAmount)) * 0.58)
+
+        // 1. Pre-delay keeps dry transients punchy right up front
         preDelayBufferL[preDelayWriteIdx] = sendLeft
         preDelayBufferR[preDelayWriteIdx] = sendRight
         var readIdx = preDelayWriteIdx - preDelaySamples
@@ -390,23 +472,46 @@ final class StereoHallReverb {
         preDelayWriteIdx += 1
         if preDelayWriteIdx >= preDelayCapacity { preDelayWriteIdx = 0 }
 
-        // 2. Band-limit WET path ONLY (~250 Hz HPF + ~7-9 kHz LPF — dry track is untouched!)
+        // 2. Wet-path-only Bandpass (~250 Hz HPF + ~7–9 kHz LPF — dry track is 100% untouched!)
         let hp = wetHPF.process(left: pdL, right: pdR)
         let bp = wetLPF.process(left: hp.0, right: hp.1)
 
-        // Blend mono sum lightly into stereo inputs for natural cohesive hall field
-        let inL = (bp.0 * 0.72 + bp.1 * 0.28) * 0.16
-        let inR = (bp.1 * 0.72 + bp.0 * 0.28) * 0.16
+        // 3. Stereo Early Reflections tap network (instant spacious 3D room aura)
+        erBufferL[erWriteIdx] = bp.0
+        erBufferR[erWriteIdx] = bp.1
+        var erOutL: Float = 0
+        var erOutR: Float = 0
+        for tap in erTaps {
+            var idx = erWriteIdx - tap.samples
+            if idx < 0 { idx += erCapacity }
+            erOutL += erBufferL[idx] * tap.gainL + erBufferR[idx] * (tap.gainR * 0.25)
+            erOutR += erBufferR[idx] * tap.gainR + erBufferL[idx] * (tap.gainL * 0.25)
+        }
+        erWriteIdx += 1
+        if erWriteIdx >= erCapacity { erWriteIdx = 0 }
 
-        // 3. Parallel damped comb bank
+        // 4. Advance quadrature chorus LFOs
+        lfoPhaseA += lfoIncA
+        if lfoPhaseA > 2.0 * Float.pi { lfoPhaseA -= 2.0 * Float.pi }
+        lfoPhaseB += lfoIncB
+        if lfoPhaseB > 2.0 * Float.pi { lfoPhaseB -= 2.0 * Float.pi }
+        let lfoA = sin(lfoPhaseA)
+        let lfoB = sin(lfoPhaseB)
+
+        // Feed diffused early reflections + send into modulated comb tank
+        let inL = (bp.0 * 0.65 + bp.1 * 0.22 + erOutL * 0.28) * 0.16
+        let inR = (bp.1 * 0.65 + bp.0 * 0.22 + erOutR * 0.28) * 0.16
+
         var accL: Float = 0
         var accR: Float = 0
         for i in 0..<combsL.count {
-            accL += combsL[i].process(inL)
-            accR += combsR[i].process(inR)
+            let lfoL = (i & 1 == 0) ? lfoA : lfoB
+            let lfoR = (i & 1 == 0) ? -lfoB : lfoA
+            accL += combsL[i].process(inL, lfo: lfoL)
+            accR += combsR[i].process(inR, lfo: lfoR)
         }
 
-        // 4. Series Schroeder all-pass diffusers for velvety tail smoothness
+        // 5. Series Schroeder all-pass diffusers for silky grain-free tail
         var diffL = accL
         var diffR = accR
         for i in 0..<allPassesL.count {
@@ -414,9 +519,14 @@ final class StereoHallReverb {
             diffR = allPassesR[i].process(diffR)
         }
 
-        // 5. Gentle stereo width cross-mix
-        let outL = (diffL * 0.88 + diffR * 0.12) * tankGain
-        let outR = (diffR * 0.88 + diffL * 0.12) * tankGain
+        // 6. Subtle Mid/Side stereo widening on the late tail + soft ducking gain
+        let mid = 0.5 * (diffL + diffR)
+        let side = 0.5 * (diffL - diffR) * 1.18
+        let lateL = (mid + side) * tankGain
+        let lateR = (mid - side) * tankGain
+
+        let outL = (lateL + erOutL * 0.26) * duckAtten
+        let outR = (lateR + erOutR * 0.26) * duckAtten
         return (outL, outR)
     }
 }

@@ -54,6 +54,7 @@ private final class DeckRenderCore: @unchecked Sendable {
     var reverbLowCutHz: Float = 250.0
     var reverbHighCutHz: Float = 7800.0
     var reverbGainDB: Float = 0.0
+    var reverbDuckAmount: Float = 0.55
 
     // Post-Fader Echo
     var echoSendTarget: Float = 0.0
@@ -130,6 +131,7 @@ private final class DeckRenderCore: @unchecked Sendable {
         var revLC: Float = 250
         var revHC: Float = 7800
         var revGainDB: Float = 0
+        var revDuck: Float = 0.55
         var echoTarget: Float = 0
         var echoDelay: Float = 0.36
         var echoFB: Float = 0.44
@@ -157,6 +159,7 @@ private final class DeckRenderCore: @unchecked Sendable {
         revLC = reverbLowCutHz
         revHC = reverbHighCutHz
         revGainDB = reverbGainDB
+        revDuck = reverbDuckAmount
         echoTarget = echoSendTarget
         echoDelay = echoDelaySeconds
         echoFB = echoFeedback
@@ -257,10 +260,13 @@ private final class DeckRenderCore: @unchecked Sendable {
             smoothedReverbSend += (revTarget - smoothedReverbSend) * smoothCoeff
             smoothedEchoSend += (echoTarget - smoothedEchoSend) * smoothCoeff
 
-            // 5. Parallel Post-Fader Reverb (wet-only HPF 250Hz + LPF 7.8kHz -> Hall/Cathedral tank)
+            // 5. Modulated Post-Fader Reverb (Early Reflections + wet HPF/LPF + LFO Hall tank + soft ducking)
             let wetRev = reverb.process(
                 sendLeft: postL * smoothedReverbSend,
-                sendRight: postR * smoothedReverbSend
+                sendRight: postR * smoothedReverbSend,
+                dryLeft: postL,
+                dryRight: postR,
+                duckAmount: revDuck
             )
 
             // 6. Parallel Post-Fader Warm BPM-Synced Stereo Echo
@@ -351,6 +357,13 @@ final class DeckController: ObservableObject, Identifiable {
         didSet { renderCore.withLock { renderCore.musicLevel = musicLevel } }
     }
     @Published var isAIStemsReady: Bool = false
+    @Published var selectedStemModel: StemModelOption = .vocFT {
+        didSet { handleStemSelectionChanged() }
+    }
+    @Published var activeAIModel: StemModelOption?
+    @Published var useStemDenoise: Bool = false {
+        didSet { handleStemSelectionChanged() }
+    }
     @Published var isSeparatingStems: Bool = false
     @Published var stemSeparationProgress: Float = 0.0
     @Published var stemError: String?
@@ -409,7 +422,7 @@ final class DeckController: ObservableObject, Identifiable {
         didSet { updateEchoDelayTime() }
     }
 
-    // Reverb FX (True Post-Fader Parallel Send, isolated wet HPF ~250Hz / LPF ~7-9kHz, 0.0 ... 0.70)
+    // Reverb FX (True Post-Fader Parallel Send, isolated wet HPF ~250Hz / LPF ~7-9kHz, soft ducking, 0.0 ... 0.70)
     @Published var isReverbActive: Bool = false {
         didSet { updateReverbMix() }
     }
@@ -440,6 +453,9 @@ final class DeckController: ObservableObject, Identifiable {
         didSet { syncReverbParamsToCore() }
     }
     @Published var reverbHighCutHz: Float = 7800 {
+        didSet { syncReverbParamsToCore() }
+    }
+    @Published var reverbDuckAmount: Float = 0.55 {
         didSet { syncReverbParamsToCore() }
     }
 
@@ -513,12 +529,55 @@ final class DeckController: ObservableObject, Identifiable {
         musicLevel = min(1.0, max(0.0, music))
     }
 
+    func handleStemSelectionChanged() {
+        stemError = nil
+        guard currentMixTrack != nil else {
+            isAIStemsReady = false
+            activeAIModel = nil
+            return
+        }
+        if let cached = NeuralStemSeparator.shared.cachedStemsIfExists(
+            cacheKey: currentTrackCacheKey,
+            model: selectedStemModel,
+            denoise: useStemDenoise
+        ),
+           let voc = RawStereoTrack(leftURL: cached.vocalsLeftURL, rightURL: cached.vocalsRightURL),
+           let inst = RawStereoTrack(leftURL: cached.instLeftURL, rightURL: cached.instRightURL) {
+            renderCore.withLock {
+                renderCore.vocalTrack = voc
+                renderCore.instTrack = inst
+                renderCore.hasAIStems = true
+            }
+            isAIStemsReady = true
+            activeAIModel = selectedStemModel
+            stemSeparationProgress = 1.0
+        } else {
+            // Keep currently loaded stems only if they match the newly selected model
+            if activeAIModel != selectedStemModel {
+                renderCore.withLock {
+                    renderCore.vocalTrack = nil
+                    renderCore.instTrack = nil
+                    renderCore.hasAIStems = false
+                }
+                isAIStemsReady = false
+                activeAIModel = nil
+                stemSeparationProgress = 0.0
+            }
+        }
+    }
+
     func runAISeparation() {
         guard let mix = currentMixTrack, !isSeparatingStems else { return }
-        if isAIStemsReady { return }
 
-        guard NeuralStemSeparator.shared.isModelAvailable else {
-            stemError = "AI model not bundled yet. Rebuild IPA on GitHub Actions."
+        let chosenModel = selectedStemModel
+        let denoise = useStemDenoise
+
+        if isAIStemsReady && activeAIModel == chosenModel {
+            return
+        }
+
+        guard NeuralStemSeparator.shared.isModelAvailable(chosenModel) else {
+            stemError = "\(chosenModel.shortName) model is not bundled in this build."
             return
         }
 
@@ -539,7 +598,9 @@ final class DeckController: ObservableObject, Identifiable {
                     try await NeuralStemSeparator.shared.separate(
                         left: leftArr,
                         right: rightArr,
-                        cacheKey: cacheKey
+                        cacheKey: cacheKey,
+                        modelOption: chosenModel,
+                        denoise: denoise
                     ) { progress in
                         Task { @MainActor [weak self] in
                             guard let self, self.loadGeneration == thisGen else { return }
@@ -558,6 +619,7 @@ final class DeckController: ObservableObject, Identifiable {
                         self.renderCore.hasAIStems = true
                     }
                     self.isAIStemsReady = true
+                    self.activeAIModel = chosenModel
                     self.stemSeparationProgress = 1.0
                 } else {
                     self.stemError = "Could not map separated stem files."
@@ -742,6 +804,7 @@ final class DeckController: ObservableObject, Identifiable {
         self.vocalLevel = 1.0
         self.musicLevel = 1.0
         self.isAIStemsReady = false
+        self.activeAIModel = nil
         self.stemSeparationProgress = 0.0
 
         renderCore.withLock {
@@ -840,6 +903,7 @@ final class DeckController: ObservableObject, Identifiable {
         self.vocalLevel = 1.0
         self.musicLevel = 1.0
         self.isAIStemsReady = false
+        self.activeAIModel = nil
         self.stemSeparationProgress = 0.0
 
         renderCore.withLock {
@@ -1028,6 +1092,7 @@ final class DeckController: ObservableObject, Identifiable {
         let lc = min(800.0, max(120.0, reverbLowCutHz))
         let hc = min(14000.0, max(3500.0, reverbHighCutHz))
         let gainDB = reverbPreset.tankGainDB
+        let duck = min(1.0, max(0.0, reverbDuckAmount))
         renderCore.withLock {
             renderCore.reverbRT60 = rt60
             renderCore.reverbDamping = damp
@@ -1035,6 +1100,7 @@ final class DeckController: ObservableObject, Identifiable {
             renderCore.reverbLowCutHz = lc
             renderCore.reverbHighCutHz = hc
             renderCore.reverbGainDB = gainDB
+            renderCore.reverbDuckAmount = duck
         }
     }
 

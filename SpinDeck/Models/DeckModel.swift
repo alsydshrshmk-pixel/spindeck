@@ -23,6 +23,49 @@ enum DeckID: String, CaseIterable, Identifiable {
     }
 }
 
+enum StemModelOption: String, CaseIterable, Identifiable, Sendable {
+    case vocFT = "UVR-MDX-NET-Voc_FT"
+    case instHQ = "UVR-MDX-NET-Inst_HQ_3"
+
+    var id: String { rawValue }
+
+    var shortName: String {
+        switch self {
+        case .vocFT: return "Voc FT"
+        case .instHQ: return "Inst HQ 3"
+        }
+    }
+
+    var badgeText: String {
+        switch self {
+        case .vocFT: return "Best Vocals"
+        case .instHQ: return "Best Music"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .vocFT: return "mic.fill"
+        case .instHQ: return "guitars.fill"
+        }
+    }
+
+    /// Both Voc FT and Inst HQ 3 use n_fft = 6144, hop = 1024, dim_f = 3072, dim_t = 256.
+    var nFFT: Int { 6144 }
+    var dimF: Int { 3072 }
+    var hop: Int { 1024 }
+    var dimT: Int { 256 }
+
+    /// CRITICAL: Inst HQ 3 predicts the INSTRUMENTAL stem (vocals = mix - output),
+    /// whereas Voc FT predicts the VOCAL stem (instrumental = mix - output).
+    var outputsInstrumental: Bool {
+        switch self {
+        case .vocFT: return false
+        case .instHQ: return true
+        }
+    }
+}
+
 enum ReverbPresetOption: String, CaseIterable, Identifiable {
     case hall = "Hall"
     case cathedral = "Cathedral"

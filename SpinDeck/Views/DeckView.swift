@@ -554,7 +554,7 @@ struct DeckView: View {
 
                     Spacer()
 
-                    Text("WET ONLY • DRY CLEAN")
+                    Text("MOD + ER • WET ONLY")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.45))
                 }
@@ -602,6 +602,20 @@ struct DeckView: View {
                     Slider(value: $deck.reverbHighCutHz, in: 4000...12000)
                         .tint(.pink)
                     Text(String(format: "%.1fkHz", deck.reverbHighCutHz / 1000.0))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 40, alignment: .trailing)
+                }
+
+                // Soft Sidechain Ducking (keeps kick/vocal punchy while reverb blooms in the gaps)
+                HStack(spacing: 8) {
+                    Text("DUCKING")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .frame(width: 50, alignment: .leading)
+                    Slider(value: $deck.reverbDuckAmount, in: 0...1)
+                        .tint(.cyan)
+                    Text("\(Int((deck.reverbDuckAmount * 100).rounded()))%")
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundColor(.white)
                         .frame(width: 40, alignment: .trailing)
