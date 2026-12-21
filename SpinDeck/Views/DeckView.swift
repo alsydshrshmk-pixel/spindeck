@@ -3,6 +3,7 @@ import SwiftUI
 struct DeckView: View {
     @ObservedObject var deck: DeckController
     let onImportAudio: () -> Void
+    let onOpenLibrary: () -> Void
     let onSync: () -> Void
 
     enum DrawerTab: String, CaseIterable {
@@ -15,7 +16,7 @@ struct DeckView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Track Header: Title, BPM, Direct Files Button & Demo Menu
+            // Track Header: Title, BPM, Direct Files Button & Library Button
             HStack(spacing: 8) {
                 Circle()
                     .fill(deck.id.accentColor)
@@ -45,7 +46,7 @@ struct DeckView: View {
 
                 Spacer()
 
-                // Direct Files button (avoids Menu dismissal issues with .fileImporter on iOS)
+                // Direct native UIDocumentPicker button (all file types selectable)
                 Button {
                     onImportAudio()
                 } label: {
@@ -59,23 +60,18 @@ struct DeckView: View {
                 }
                 .disabled(deck.isLoading)
 
-                // Demo Tracks Menu
-                Menu {
-                    ForEach(DemoTrackPreset.allCases) { preset in
-                        Button {
-                            deck.loadDemoTrack(preset)
-                        } label: {
-                            Label(preset.rawValue, systemImage: "waveform")
-                        }
-                    }
+                // Library Sheet (Saved Tracks, Music App, Demo Grooves)
+                Button {
+                    onOpenLibrary()
                 } label: {
                     Image(systemName: "music.note.list")
                         .font(.system(size: 12, weight: .semibold))
                         .padding(6)
-                        .background(Color.white.opacity(0.1))
+                        .background(Color.white.opacity(0.12))
                         .foregroundColor(.white)
                         .clipShape(Circle())
                 }
+                .disabled(deck.isLoading)
             }
 
             if let loadError = deck.loadError {
@@ -300,6 +296,93 @@ struct DeckView: View {
                         .foregroundColor(.gray)
                         .cornerRadius(7)
                 }
+            }
+
+            // Always-visible Reverb Intensity Bar (Light -> Heavy)
+            VStack(spacing: 5) {
+                FXIntensityBar(
+                    title: "REVERB",
+                    icon: "sparkles",
+                    accentStart: Color.purple,
+                    accentEnd: Color.pink,
+                    value: $deck.reverbWetDry,
+                    isActive: deck.isReverbActive,
+                    badgeText: nil,
+                    onSetValue: { level in
+                        deck.setReverbLevel(level)
+                    },
+                    presetMenu: AnyView(
+                        Menu {
+                            ForEach(ReverbPresetOption.allCases) { preset in
+                                Button {
+                                    deck.reverbPreset = preset
+                                    if !deck.isReverbActive {
+                                        deck.setReverbLevel(max(deck.reverbWetDry, 0.45))
+                                    }
+                                } label: {
+                                    Label(
+                                        preset.rawValue,
+                                        systemImage: deck.reverbPreset == preset ? "checkmark" : preset.iconName
+                                    )
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text(deck.reverbPreset.rawValue)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 7, weight: .bold))
+                            }
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.28))
+                            .foregroundColor(.white)
+                            .cornerRadius(4)
+                        }
+                    )
+                )
+
+                // Quick 1-tap Reverb level presets
+                HStack(spacing: 5) {
+                    ForEach([
+                        ("OFF", Float(0.0)),
+                        ("LIGHT", Float(0.25)),
+                        ("MED", Float(0.55)),
+                        ("HEAVY", Float(0.85)),
+                        ("MAX", Float(1.0))
+                    ], id: \.0) { label, level in
+                        let current = deck.isReverbActive ? deck.reverbWetDry : 0.0
+                        let isSelected = (level == 0 && current < 0.02)
+                            || (level > 0 && abs(current - level) < 0.12)
+                        Button {
+                            deck.setReverbLevel(level)
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(isSelected ? Color.purple.opacity(0.65) : Color.white.opacity(0.06))
+                                .foregroundColor(isSelected ? .white : .gray)
+                                .cornerRadius(5)
+                        }
+                    }
+                }
+            }
+
+            // Show Echo Intensity Bar directly on the deck whenever Echo is active
+            if deck.isEchoActive {
+                FXIntensityBar(
+                    title: "ECHO",
+                    icon: "dot.radiowaves.left.and.right",
+                    accentStart: Color.orange,
+                    accentEnd: Color.yellow,
+                    value: $deck.echoWetDry,
+                    isActive: deck.isEchoActive,
+                    badgeText: deck.echoDivision.rawValue,
+                    onSetValue: { level in
+                        deck.setEchoLevel(level)
+                    }
+                )
             }
 
             // Expandable Tabbed FX & EQ Rack

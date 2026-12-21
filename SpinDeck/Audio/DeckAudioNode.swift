@@ -215,6 +215,40 @@ final class DeckController: ObservableObject, Identifiable {
             || abs(eqLow) > 0.2 || abs(eqMid) > 0.2 || abs(eqHigh) > 0.2
     }
 
+    var reverbIntensityLabel: String {
+        let pct = Int(((isReverbActive ? reverbWetDry : 0) * 100).rounded())
+        switch pct {
+        case 0: return "OFF"
+        case 1...33: return "LIGHT"
+        case 34...66: return "MED"
+        case 67...90: return "HEAVY"
+        default: return "MAX"
+        }
+    }
+
+    func setReverbLevel(_ value: Float) {
+        let clamped = min(1.0, max(0.0, value))
+        reverbWetDry = clamped
+        if clamped > 0.01 {
+            if !isReverbActive { isReverbActive = true }
+        } else {
+            isReverbActive = false
+            isWashActive = false
+        }
+        updateReverbMix()
+    }
+
+    func setEchoLevel(_ value: Float) {
+        let clamped = min(1.0, max(0.0, value))
+        echoWetDry = clamped
+        if clamped > 0.01 {
+            if !isEchoActive { isEchoActive = true }
+        } else {
+            isEchoActive = false
+        }
+        updateEchoMix()
+    }
+
     // MARK: - FX Quick Actions (djay style)
 
     func toggleReverbPad() {
@@ -222,7 +256,7 @@ final class DeckController: ObservableObject, Identifiable {
             isReverbActive = false
         } else {
             if reverbWetDry < 0.05 {
-                reverbWetDry = 0.45
+                reverbWetDry = 0.50
             }
             isReverbActive = true
         }
@@ -288,16 +322,21 @@ final class DeckController: ObservableObject, Identifiable {
             }
         }
 
-        // 1. Safely copy from Files / iCloud Drive / third-party provider while security-scoped access is active
-        let accessing = url.startAccessingSecurityScopedResource()
-        let copiedSourceURL: URL
-        do {
-            copiedSourceURL = try Self.copyToCache(url: url, deckID: id.rawValue)
-            if accessing { url.stopAccessingSecurityScopedResource() }
-        } catch {
-            if accessing { url.stopAccessingSecurityScopedResource() }
-            self.loadError = error.localizedDescription
-            throw error
+        // 1. Copy local/provider file into temp cache (skip copy for ipod-library:// URLs from Apple Music app)
+        let isMusicLibraryURL = (url.scheme == "ipod-library")
+        let sourceForDecode: URL
+        if isMusicLibraryURL {
+            sourceForDecode = url
+        } else {
+            let accessing = url.startAccessingSecurityScopedResource()
+            do {
+                sourceForDecode = try Self.copyToCache(url: url, deckID: id.rawValue)
+                if accessing { url.stopAccessingSecurityScopedResource() }
+            } catch {
+                if accessing { url.stopAccessingSecurityScopedResource() }
+                self.loadError = error.localizedDescription
+                throw error
+            }
         }
 
         // 2. Decode on a background task to a standard 44.1kHz stereo Float32 .caf for rock-solid DJ seeking & low RAM
@@ -305,15 +344,19 @@ final class DeckController: ObservableObject, Identifiable {
         let decoded: DecodedTrackResult
         do {
             decoded = try await Task.detached(priority: .userInitiated) {
-                try await Self.decodeAudioToCAF(sourceURL: copiedSourceURL, deckID: deckRawID)
+                try await Self.decodeAudioToCAF(sourceURL: sourceForDecode, deckID: deckRawID)
             }.value
         } catch {
-            try? FileManager.default.removeItem(at: copiedSourceURL)
+            if !isMusicLibraryURL {
+                try? FileManager.default.removeItem(at: sourceForDecode)
+            }
             self.loadError = error.localizedDescription
             throw error
         }
 
-        try? FileManager.default.removeItem(at: copiedSourceURL)
+        if !isMusicLibraryURL {
+            try? FileManager.default.removeItem(at: sourceForDecode)
+        }
 
         // Ignore stale load if user picked another track while decoding
         guard self.loadGeneration == thisGen else {
@@ -700,18 +743,31 @@ final class DeckController: ObservableObject, Identifiable {
 
     nonisolated private static func copyToCache(url: URL, deckID: String) throws -> URL {
         let dir = try cacheDirectory()
-        let ext = url.pathExtension.isEmpty ? "audio" : url.pathExtension
+        let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension
         let destURL = dir.appendingPathComponent("src_\(deckID)_\(UUID().uuidString).\(ext)")
+        let fm = FileManager.default
 
+        if fm.fileExists(atPath: destURL.path) {
+            try? fm.removeItem(at: destURL)
+        }
+
+        // Fast path: files already copied into sandbox (e.g. via asCopy: true or Documents/Tracks/)
+        if fm.isReadableFile(atPath: url.path) {
+            if (try? fm.copyItem(at: url, to: destURL)) != nil {
+                return destURL
+            }
+        }
+
+        // Coordinated read for external/cloud providers
         var coordinationError: NSError?
         var copyError: Error?
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { readableURL in
             do {
-                if FileManager.default.fileExists(atPath: destURL.path) {
-                    try FileManager.default.removeItem(at: destURL)
+                if fm.fileExists(atPath: destURL.path) {
+                    try fm.removeItem(at: destURL)
                 }
-                try FileManager.default.copyItem(at: readableURL, to: destURL)
+                try fm.copyItem(at: readableURL, to: destURL)
             } catch {
                 copyError = error
             }
@@ -726,13 +782,25 @@ final class DeckController: ObservableObject, Identifiable {
         let dir = try cacheDirectory()
         let outURL = dir.appendingPathComponent("deck_\(deckID)_\(UUID().uuidString).caf")
 
-        // Try AVAssetReader first (supports MP3, M4A, AAC, WAV, AIFF, FLAC, ALAC, MP4, MOV)
+        // Try AVAssetReader first (supports MP3, M4A, AAC, WAV, AIFF, FLAC, ALAC, MP4, MOV, ipod-library)
         do {
             return try await decodeWithAssetReader(sourceURL: sourceURL, outURL: outURL)
-        } catch {
+        } catch let readerError {
             try? FileManager.default.removeItem(at: outURL)
+            if sourceURL.scheme == "ipod-library" {
+                throw readerError
+            }
             // Fallback to chunked AVAudioFile + AVAudioConverter
-            return try decodeWithAudioFileFallback(sourceURL: sourceURL, outURL: outURL)
+            do {
+                return try decodeWithAudioFileFallback(sourceURL: sourceURL, outURL: outURL)
+            } catch let fallbackError {
+                try? FileManager.default.removeItem(at: outURL)
+                throw NSError(
+                    domain: "SpinDeck",
+                    code: -30,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not play this file. Make sure it is a valid audio file (MP3, M4A, WAV, FLAC). Detail: \(readerError.localizedDescription) / \(fallbackError.localizedDescription)"]
+                )
+            }
         }
     }
 
@@ -798,50 +866,62 @@ final class DeckController: ObservableObject, Identifiable {
         var chunkPeaks: [Float] = []
         chunkPeaks.reserveCapacity(4000)
 
+        var writeError: Error?
         while let sampleBuffer = output.copyNextSampleBuffer() {
-            var blockBuffer: CMBlockBuffer?
-            var audioBufferList = AudioBufferList()
-            let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-                sampleBuffer,
-                bufferListSizeNeededOut: nil,
-                bufferListOut: &audioBufferList,
-                bufferListSize: MemoryLayout<AudioBufferList>.size,
-                blockBufferAllocator: nil,
-                blockBufferMemoryAllocator: nil,
-                flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-                blockBufferOut: &blockBuffer
-            )
-            guard status == noErr,
-                  let dataPtr = audioBufferList.mBuffers.mData else {
-                continue
-            }
-
-            let byteCount = Int(audioBufferList.mBuffers.mDataByteSize)
-            let floatCount = byteCount / MemoryLayout<Float>.size
-            let frameCount = floatCount / 2
-            guard frameCount > 0 else { continue }
-
-            let srcFloats = dataPtr.assumingMemoryBound(to: Float.self)
-            guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: writeFormat, frameCapacity: AVAudioFrameCount(frameCount)) else {
-                continue
-            }
-            pcmBuf.frameLength = AVAudioFrameCount(frameCount)
-
-            if let dstL = pcmBuf.floatChannelData?[0], let dstR = pcmBuf.floatChannelData?[1] {
-                var peak: Float = 0
-                for i in 0..<frameCount {
-                    let l = srcFloats[i * 2]
-                    let r = srcFloats[i * 2 + 1]
-                    dstL[i] = l
-                    dstR[i] = r
-                    let a = abs(l)
-                    if a > peak { peak = a }
+            autoreleasepool {
+                var blockBuffer: CMBlockBuffer?
+                var audioBufferList = AudioBufferList()
+                let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                    sampleBuffer,
+                    bufferListSizeNeededOut: nil,
+                    bufferListOut: &audioBufferList,
+                    bufferListSize: MemoryLayout<AudioBufferList>.size,
+                    blockBufferAllocator: nil,
+                    blockBufferMemoryAllocator: nil,
+                    flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+                    blockBufferOut: &blockBuffer
+                )
+                guard status == noErr,
+                      audioBufferList.mNumberBuffers >= 1,
+                      let dataPtr = audioBufferList.mBuffers.mData else {
+                    return
                 }
-                chunkPeaks.append(peak)
-            }
 
-            try outFile.write(from: pcmBuf)
-            totalFramesWritten += AVAudioFramePosition(frameCount)
+                let byteCount = Int(audioBufferList.mBuffers.mDataByteSize)
+                let floatCount = byteCount / MemoryLayout<Float>.size
+                let frameCount = floatCount / 2
+                guard frameCount > 0 else { return }
+
+                let srcFloats = dataPtr.assumingMemoryBound(to: Float.self)
+                guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: writeFormat, frameCapacity: AVAudioFrameCount(frameCount)) else {
+                    return
+                }
+                pcmBuf.frameLength = AVAudioFrameCount(frameCount)
+
+                if let dstL = pcmBuf.floatChannelData?[0], let dstR = pcmBuf.floatChannelData?[1] {
+                    var peak: Float = 0
+                    for i in 0..<frameCount {
+                        let l = srcFloats[i * 2]
+                        let r = srcFloats[i * 2 + 1]
+                        dstL[i] = l
+                        dstR[i] = r
+                        let a = abs(l)
+                        if a > peak { peak = a }
+                    }
+                    chunkPeaks.append(peak)
+                }
+
+                do {
+                    try outFile.write(from: pcmBuf)
+                    totalFramesWritten += AVAudioFramePosition(frameCount)
+                } catch {
+                    writeError = error
+                }
+            }
+            if let writeError {
+                reader.cancelReading()
+                throw writeError
+            }
         }
 
         if reader.status == .failed {

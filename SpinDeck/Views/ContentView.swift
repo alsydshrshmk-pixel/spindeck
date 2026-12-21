@@ -1,21 +1,12 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var engine: DJEngine
     @Environment(\.horizontalSizeClass) private var sizeClass
 
-    @State private var importingForDeck: DeckID?
-    @State private var isFileImporterPresented = false
+    @StateObject private var libraryStore = TrackLibraryStore()
+    @State private var libraryTargetDeck: DeckID?
     @State private var importError: String?
-
-    private var supportedAudioTypes: [UTType] {
-        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .movie, .mpeg4Movie]
-        if let flac = UTType("org.xiph.flac") {
-            types.append(flac)
-        }
-        return types
-    }
 
     var body: some View {
         ZStack {
@@ -48,6 +39,18 @@ struct ContentView: View {
                             .foregroundColor(.red)
                             .lineLimit(1)
                     }
+
+                    Button {
+                        libraryTargetDeck = .a
+                    } label: {
+                        Label("Library", systemImage: "folder.badge.plus")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.12))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
@@ -59,12 +62,14 @@ struct ContentView: View {
                             HStack(alignment: .top, spacing: 12) {
                                 DeckView(
                                     deck: engine.deckA,
-                                    onImportAudio: { openImporter(for: .a) },
+                                    onImportAudio: { pickFromFiles(for: .a) },
+                                    onOpenLibrary: { libraryTargetDeck = .a },
                                     onSync: { engine.syncDeck(.a, to: .b) }
                                 )
                                 DeckView(
                                     deck: engine.deckB,
-                                    onImportAudio: { openImporter(for: .b) },
+                                    onImportAudio: { pickFromFiles(for: .b) },
+                                    onOpenLibrary: { libraryTargetDeck = .b },
                                     onSync: { engine.syncDeck(.b, to: .a) }
                                 )
                             }
@@ -76,7 +81,8 @@ struct ContentView: View {
                         VStack(spacing: 10) {
                             DeckView(
                                 deck: engine.deckA,
-                                onImportAudio: { openImporter(for: .a) },
+                                onImportAudio: { pickFromFiles(for: .a) },
+                                onOpenLibrary: { libraryTargetDeck = .a },
                                 onSync: { engine.syncDeck(.a, to: .b) }
                             )
 
@@ -84,7 +90,8 @@ struct ContentView: View {
 
                             DeckView(
                                 deck: engine.deckB,
-                                onImportAudio: { openImporter(for: .b) },
+                                onImportAudio: { pickFromFiles(for: .b) },
+                                onOpenLibrary: { libraryTargetDeck = .b },
                                 onSync: { engine.syncDeck(.b, to: .a) }
                             )
                         }
@@ -94,12 +101,23 @@ struct ContentView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $isFileImporterPresented,
-            allowedContentTypes: supportedAudioTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            handleFileImport(result)
+        .sheet(item: $libraryTargetDeck) { targetDeck in
+            TrackLibraryView(
+                targetDeck: targetDeck,
+                libraryStore: libraryStore,
+                onPickFromFiles: { pickFromFiles(for: targetDeck) },
+                onPickFromMusicApp: { pickFromMusicApp(for: targetDeck) },
+                onSelectURL: { url in loadURL(url, into: targetDeck, persist: false) },
+                onSelectDemo: { preset in
+                    let deck = targetDeck == .a ? engine.deckA : engine.deckB
+                    deck.loadDemoTrack(preset)
+                }
+            )
+        }
+        .onOpenURL { incomingURL in
+            // Support "Open in / Share to SpinDeck" from Files, WhatsApp, Telegram, Safari
+            let target: DeckID = engine.deckA.isPlaying && !engine.deckB.isPlaying ? .b : .a
+            loadURL(incomingURL, into: target, persist: true)
         }
         .alert("Import Error", isPresented: Binding(
             get: { importError != nil },
@@ -111,27 +129,43 @@ struct ContentView: View {
         }
     }
 
-    private func openImporter(for deck: DeckID) {
-        importingForDeck = deck
-        DispatchQueue.main.async {
-            isFileImporterPresented = true
+    private func pickFromFiles(for deck: DeckID) {
+        NativeMediaPickers.shared.presentFilePicker { result in
+            switch result {
+            case .success(let url):
+                loadURL(url, into: deck, persist: true)
+            case .failure(let error):
+                importError = error.localizedDescription
+            }
         }
     }
 
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first, let targetDeck = importingForDeck else { return }
-            let deck = targetDeck == .a ? engine.deckA : engine.deckB
-            Task { @MainActor in
-                do {
-                    try await deck.loadFile(url: url)
-                } catch {
-                    importError = error.localizedDescription
-                }
+    private func pickFromMusicApp(for deck: DeckID) {
+        NativeMediaPickers.shared.presentMusicLibraryPicker { result in
+            switch result {
+            case .success(let url):
+                loadURL(url, into: deck, persist: false)
+            case .failure(let error):
+                importError = error.localizedDescription
             }
-        case .failure(let error):
-            importError = error.localizedDescription
+        }
+    }
+
+    private func loadURL(_ url: URL, into targetDeck: DeckID, persist: Bool) {
+        let deck = targetDeck == .a ? engine.deckA : engine.deckB
+        Task { @MainActor in
+            let urlToLoad: URL
+            if persist {
+                urlToLoad = libraryStore.persistToLibrary(from: url)
+            } else {
+                urlToLoad = url
+            }
+
+            do {
+                try await deck.loadFile(url: urlToLoad)
+            } catch {
+                importError = error.localizedDescription
+            }
         }
     }
 }
