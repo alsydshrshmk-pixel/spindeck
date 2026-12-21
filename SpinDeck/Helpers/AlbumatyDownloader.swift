@@ -23,13 +23,14 @@ struct ResolvedAudioLink {
     let pageURL: URL
     let initialTitle: String
     let initialArtist: String?
+    let artworkURL: URL?
 }
 
 /// Native URLSession Downloader supporting:
 /// 1) Parallel Song-Name Search across Albumaty (`search.php?q=...`) AND iTunes official catalog.
-/// 2) One-tap direct download from Albumaty song results (with automatic iTunes cover lookup).
+/// 2) One-tap direct download from Albumaty song results (with automatic iTunes/Deezer/Albumaty cover art).
 /// 3) Direct Albumaty page URL or direct `.mp3`/`.m4a`/`.wav` URL fallback.
-/// 4) Strict match scoring so wrong song names or album covers are NEVER embedded.
+/// 4) Phonetic + strict match scoring so wrong song names or album covers are NEVER embedded.
 @MainActor
 final class AlbumatyDownloader: NSObject, ObservableObject {
     @Published var phase: DownloadPhase = .idle
@@ -44,6 +45,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
     @Published var activeAlbumatyID: String?
     @Published var failedNeedsDirectLink: Bool = false
 
+    private var lastSearchQuery: String = ""
     private var downloadSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
     private var downloadContinuation: CheckedContinuation<URL, Error>?
@@ -91,6 +93,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             return
         }
 
+        lastSearchQuery = trimmed
         isSearching = true
         searchStatusMessage = nil
         failedNeedsDirectLink = false
@@ -163,10 +166,17 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         isBusy = true
         phase = .analyzing
 
+        let effectiveQuery: String? = {
+            if let q = rawQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                return q
+            }
+            return lastSearchQuery.isEmpty ? nil : lastSearchQuery
+        }()
+
         Task { [weak self] in
             guard let self else { return }
             do {
-                let resolved = try await Self.searchAlbumatyForTrack(track, rawQuery: rawQuery)
+                let resolved = try await Self.searchAlbumatyForTrack(track, rawQuery: effectiveQuery)
                 try await self.downloadAndProcess(
                     resolved: resolved,
                     referer: resolved.pageURL,
@@ -252,8 +262,8 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         let finalTitle: String
         let finalArtist: String
         let finalAlbum: String?
-        let coverJPEG: Data?
-        let matchedOfficially: Bool
+        var coverJPEG: Data?
+        let coverSource: String?
 
         if let overrideTrack {
             finalTitle = overrideTrack.title
@@ -261,10 +271,11 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             finalAlbum = overrideTrack.album
             if let artURL = overrideTrack.artworkURL600 ?? overrideTrack.artworkURL100 {
                 coverJPEG = try? await iTunesMetadataService.downloadJPEG(from: artURL)
-            } else {
-                coverJPEG = nil
             }
-            matchedOfficially = true
+            if coverJPEG == nil, let fallbackArt = resolved.artworkURL {
+                coverJPEG = try? await iTunesMetadataService.downloadJPEG(from: fallbackArt, referer: resolved.pageURL)
+            }
+            coverSource = coverJPEG != nil ? "official cover" : nil
         } else {
             let cleaned = iTunesMetadataService.cleanTitleAndArtist(
                 rawTitle: resolved.initialTitle,
@@ -278,7 +289,14 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             finalArtist = official?.artist ?? (cleaned.artist ?? "Unknown Artist")
             finalAlbum = official?.album
             coverJPEG = official?.artworkJPEG
-            matchedOfficially = (official != nil)
+            if coverJPEG != nil {
+                coverSource = "official HD cover"
+            } else if let fallbackArt = resolved.artworkURL {
+                coverJPEG = try? await iTunesMetadataService.downloadJPEG(from: fallbackArt, referer: resolved.pageURL)
+                coverSource = coverJPEG != nil ? "album cover" : nil
+            } else {
+                coverSource = nil
+            }
         }
 
         self.phase = .embeddingTags
@@ -297,9 +315,11 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
                 album: finalAlbum,
                 artworkJPEG: coverJPEG
             )
-            if matchedOfficially && embedded {
-                tagMessage = "Saved with official cover: \(finalArtist) – \(finalTitle)"
-            } else if !matchedOfficially {
+            if let coverSource, embedded {
+                tagMessage = "Saved with \(coverSource): \(finalArtist) – \(finalTitle)"
+            } else if coverSource != nil {
+                tagMessage = "Saved with \(coverSource) in Library: \(finalArtist) – \(finalTitle)"
+            } else {
                 tagMessage = "Saved as \(finalArtist) – \(finalTitle) (edit cover anytime in Library)"
             }
         } catch {
@@ -441,16 +461,19 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             return a.title.count < b.title.count
         }
 
-        // Inspect top 4 candidate song pages and prefer one whose artist/title matches!
+        // Inspect top 4 candidate song pages and prefer one whose artist/title matches (token OR phonetic!)
         var bestResolved: ResolvedAudioLink?
         for cand in ranked.prefix(4) {
             if let resolved = try? await resolveAudioLink(from: cand.pageURL) {
                 if bestResolved == nil {
                     bestResolved = resolved
                 }
-                let pageArtistTokens = iTunesMetadataService.normalizedTokens(resolved.initialArtist ?? "")
-                if !artistTokens.isEmpty && !pageArtistTokens.isEmpty &&
-                    iTunesMetadataService.tokenOverlap(artistTokens, pageArtistTokens) >= 0.4 {
+                let pageArtist = resolved.initialArtist ?? ""
+                let pageArtistTokens = iTunesMetadataService.normalizedTokens(pageArtist)
+                let artistMatch = (!artistTokens.isEmpty && !pageArtistTokens.isEmpty &&
+                    iTunesMetadataService.tokenOverlap(artistTokens, pageArtistTokens) >= 0.4) ||
+                    (!pageArtist.isEmpty && iTunesMetadataService.phoneticSimilarity(track.artist, pageArtist) >= 0.65)
+                if artistMatch {
                     return resolved
                 }
                 // If user picked an English iTunes item from an Arabic rawQuery, exact title match wins
@@ -493,7 +516,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         if directExtensions.contains(lowerExt) {
             let guess = url.deletingPathExtension().lastPathComponent
             let cleaned = iTunesMetadataService.cleanTitleAndArtist(rawTitle: guess)
-            return ResolvedAudioLink(mp3URL: url, pageURL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist)
+            return ResolvedAudioLink(mp3URL: url, pageURL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist, artworkURL: nil)
         }
 
         var request = URLRequest(url: url)
@@ -511,7 +534,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
         if contentType.contains("audio/") || contentType.contains("mpeg") {
             let guess = url.deletingPathExtension().lastPathComponent
             let cleaned = iTunesMetadataService.cleanTitleAndArtist(rawTitle: guess)
-            return ResolvedAudioLink(mp3URL: url, pageURL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist)
+            return ResolvedAudioLink(mp3URL: url, pageURL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist, artworkURL: nil)
         }
 
         if http.statusCode == 403 || http.statusCode == 503 {
@@ -552,6 +575,22 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
                 .trimmingCharacters(in: CharacterSet(charactersIn: " -–—|"))
         }
 
+        // Extract real album cover art URL (skipping generic site logos / empty placeholders)
+        let rawImage = extractFirstMatch(in: html, pattern: "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']")
+            ?? extractFirstMatch(in: html, pattern: "<meta[^>]+name=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']")
+        var fallbackArtworkURL: URL?
+        if let rawImage {
+            let trimmedImg = rawImage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerImg = trimmedImg.lowercased()
+            if !lowerImg.contains("empty.png") && !lowerImg.contains("favicon") && !lowerImg.contains("logo") && !lowerImg.contains("placeholder") {
+                if let direct = URL(string: trimmedImg), direct.scheme != nil {
+                    fallbackArtworkURL = direct
+                } else {
+                    fallbackArtworkURL = URL(string: trimmedImg, relativeTo: url)?.absoluteURL
+                }
+            }
+        }
+
         let unescapedHTML = html.replacingOccurrences(of: "\\/", with: "/")
         var candidates: [String] = []
 
@@ -589,7 +628,7 @@ final class AlbumatyDownloader: NSObject, ObservableObject {
             )
         }
 
-        return ResolvedAudioLink(mp3URL: bestMP3, pageURL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist)
+        return ResolvedAudioLink(mp3URL: bestMP3, pageURL: url, initialTitle: cleaned.title, initialArtist: cleaned.artist, artworkURL: fallbackArtworkURL)
     }
 
     private static func score(url: URL) -> Int {

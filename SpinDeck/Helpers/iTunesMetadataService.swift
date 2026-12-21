@@ -125,38 +125,131 @@ enum iTunesMetadataService {
         return Array(collected.prefix(15))
     }
 
-    /// Searches iTunes Search API (EG storefront first for Arabic catalog accuracy, then US/global fallback).
+    /// Searches iTunes Search API (EG then US) with strict + cross-script-safe matching,
+    /// then falls back to Deezer's public API (no login) for high-res official covers.
     static func fetchOfficialMetadata(title: String, artist: String?) async -> OfficialTrackMetadata? {
-        let queryParts = [artist, title]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let query = queryParts.joined(separator: " ")
-        guard !query.isEmpty else { return nil }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
 
-        // Try EG store first (great for Amr Diab, Cairokee, Wegz, Tamer Hosny, etc.), then global
-        for country in ["EG", "US"] {
-            if let hit = await queryStore(term: query, targetTitle: title, targetArtist: artist, country: country) {
-                var artworkData: Data?
-                if let url100 = hit.artworkUrl100 {
-                    // Upgrade 100x100bb -> 600x600bb high-res artwork
-                    let hiResString = url100.replacingOccurrences(of: "100x100bb", with: "600x600bb")
-                    if let hiResURL = URL(string: hiResString) {
-                        artworkData = try? await downloadJPEG(from: hiResURL)
+        var queries: [String] = []
+        if let cleanArtist, !cleanArtist.isEmpty {
+            queries.append("\(cleanArtist) \(cleanTitle)")
+        }
+        queries.append(cleanTitle)
+
+        // 1. iTunes Search API (600x600 high-res cover art)
+        for query in queries {
+            for country in ["EG", "US"] {
+                if let hit = await queryStore(term: query, targetTitle: cleanTitle, targetArtist: cleanArtist, country: country) {
+                    var artworkData: Data?
+                    if let url100 = hit.artworkUrl100 {
+                        let hiResString = url100.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+                        if let hiResURL = URL(string: hiResString) {
+                            artworkData = try? await downloadJPEG(from: hiResURL)
+                        }
+                        if artworkData == nil, let fallbackURL = URL(string: url100) {
+                            artworkData = try? await downloadJPEG(from: fallbackURL)
+                        }
                     }
-                    if artworkData == nil, let fallbackURL = URL(string: url100) {
-                        artworkData = try? await downloadJPEG(from: fallbackURL)
-                    }
+
+                    return OfficialTrackMetadata(
+                        title: hit.trackName ?? cleanTitle,
+                        artist: hit.artistName ?? (cleanArtist ?? "Unknown Artist"),
+                        album: hit.collectionName,
+                        artworkJPEG: artworkData
+                    )
                 }
-
-                return OfficialTrackMetadata(
-                    title: hit.trackName ?? title,
-                    artist: hit.artistName ?? (artist ?? "Unknown Artist"),
-                    album: hit.collectionName,
-                    artworkJPEG: artworkData
-                )
             }
         }
+
+        // 2. Deezer public Search API fallback (500x500 official cover art, zero auth)
+        if let deezerHit = await fetchDeezerMetadata(title: cleanTitle, artist: cleanArtist) {
+            return deezerHit
+        }
+
         return nil
+    }
+
+    private struct DeezerSearchResponse: Decodable {
+        let data: [DeezerTrack]?
+    }
+
+    private struct DeezerTrack: Decodable {
+        let title: String?
+        let artist: DeezerArtist?
+        let album: DeezerAlbum?
+    }
+
+    private struct DeezerArtist: Decodable {
+        let name: String?
+    }
+
+    private struct DeezerAlbum: Decodable {
+        let title: String?
+        let cover_big: String?
+        let cover_xl: String?
+    }
+
+    static func fetchDeezerMetadata(title: String, artist: String?) async -> OfficialTrackMetadata? {
+        let term = [artist, title]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !term.isEmpty else { return nil }
+
+        var comps = URLComponents(string: "https://api.deezer.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: term),
+            URLQueryItem(name: "limit", value: "10")
+        ]
+        guard let url = comps?.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(DeezerSearchResponse.self, from: data),
+              let tracks = decoded.data, !tracks.isEmpty else {
+            return nil
+        }
+
+        var bestTrack: DeezerTrack?
+        var bestScore: Double = 0.0
+
+        for tr in tracks {
+            let s = computeMatchScore(
+                candidateTitle: tr.title ?? "",
+                candidateArtist: tr.artist?.name ?? "",
+                hasArtwork: (tr.album?.cover_big ?? tr.album?.cover_xl) != nil,
+                targetTitle: title,
+                targetArtist: artist
+            )
+            if s > bestScore {
+                bestScore = s
+                bestTrack = tr
+            }
+        }
+
+        guard bestScore >= 0.62, let chosen = bestTrack else {
+            return nil
+        }
+
+        let coverURLString = chosen.album?.cover_xl ?? chosen.album?.cover_big
+        var jpeg: Data?
+        if let s = coverURLString, let artURL = URL(string: s) {
+            jpeg = try? await downloadJPEG(from: artURL)
+        }
+        guard jpeg != nil else { return nil }
+
+        return OfficialTrackMetadata(
+            title: chosen.title ?? title,
+            artist: chosen.artist?.name ?? (artist ?? "Unknown Artist"),
+            album: chosen.album?.title,
+            artworkJPEG: jpeg
+        )
     }
 
     private static func fetchRawResults(term: String, country: String, limit: Int) async -> [iTunesTrackItem] {
@@ -192,9 +285,21 @@ enum iTunesMetadataService {
         var bestScore: Double = 0.0
 
         for item in results {
-            var s = matchScore(item: item, targetTitle: targetTitle, targetArtist: targetArtist)
+            var s = computeMatchScore(
+                candidateTitle: item.trackName ?? "",
+                candidateArtist: item.artistName ?? "",
+                hasArtwork: item.artworkUrl100 != nil,
+                targetTitle: targetTitle,
+                targetArtist: targetArtist
+            )
             if let artist = targetArtist, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let swapped = matchScore(item: item, targetTitle: artist, targetArtist: targetTitle)
+                let swapped = computeMatchScore(
+                    candidateTitle: item.trackName ?? "",
+                    candidateArtist: item.artistName ?? "",
+                    hasArtwork: item.artworkUrl100 != nil,
+                    targetTitle: artist,
+                    targetArtist: targetTitle
+                )
                 s = max(s, swapped)
             }
             if s > bestScore {
@@ -203,38 +308,136 @@ enum iTunesMetadataService {
             }
         }
 
-        // Reject weak guesses so the original filename/cover stays untouched
-        guard bestScore >= 0.58 else {
+        // Reject weak guesses so unrelated tracks & covers are never applied
+        guard bestScore >= 0.62 else {
             return nil
         }
         return bestItem
     }
 
-    /// Computes a 0...1 similarity score between query title/artist and an iTunes candidate.
-    private static func matchScore(item: iTunesTrackItem, targetTitle: String, targetArtist: String?) -> Double {
+    /// Computes a 0...1 similarity score between query title/artist and a catalog candidate.
+    /// Supports Arabic <-> English transliteration via consonant-skeleton phonetic similarity
+    /// (e.g. "عمرو دياب - تملي معاك" matches "Amr Diab - Tamly Maak" at ~0.93,
+    /// while "Father Joseph John" or "Melo'Dine" are rejected at < 0.45).
+    static func computeMatchScore(
+        candidateTitle: String,
+        candidateArtist: String,
+        hasArtwork: Bool,
+        targetTitle: String,
+        targetArtist: String?
+    ) -> Double {
         let qTitle = normalizedTokens(targetTitle)
-        let rTitle = normalizedTokens(item.trackName ?? "")
+        let rTitle = normalizedTokens(candidateTitle)
         guard !qTitle.isEmpty, !rTitle.isEmpty else { return 0.0 }
 
-        let titleOverlap = tokenOverlap(qTitle, rTitle)
-        let exactTitleBonus = (qTitle == rTitle) ? 0.25 : 0.0
+        let titleTokenScore = tokenOverlap(qTitle, rTitle)
+        let titlePhonetic = phoneticSimilarity(targetTitle, candidateTitle)
+        let titleSim = max(titleTokenScore, containsArabic(targetTitle) != containsArabic(candidateTitle) ? titlePhonetic : 0.0)
 
         var score: Double
         if let targetArtist, !targetArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let qArtist = normalizedTokens(targetArtist)
-            let rArtist = normalizedTokens(item.artistName ?? "")
-            let artistOverlap = qArtist.isEmpty || rArtist.isEmpty ? 0.0 : tokenOverlap(qArtist, rArtist)
-            score = titleOverlap * 0.65 + artistOverlap * 0.35 + exactTitleBonus
-            if titleOverlap < 0.40 { score *= 0.35 }
-            if !qArtist.isEmpty && !rArtist.isEmpty && artistOverlap < 0.25 { score *= 0.55 }
+            let rArtist = normalizedTokens(candidateArtist)
+            let artistTokenScore = (qArtist.isEmpty || rArtist.isEmpty) ? 0.0 : tokenOverlap(qArtist, rArtist)
+            let artistPhonetic = phoneticSimilarity(targetArtist, candidateArtist)
+            let artistSim = max(artistTokenScore, containsArabic(targetArtist) != containsArabic(candidateArtist) ? artistPhonetic : 0.0)
+
+            // Both title AND artist must genuinely agree (prevents covers/tributes/wrong artists!)
+            if titleSim < 0.55 || artistSim < 0.60 {
+                return 0.0
+            }
+            score = titleSim * 0.60 + artistSim * 0.40
         } else {
-            score = titleOverlap * 0.90 + exactTitleBonus
+            if titleSim < 0.65 {
+                return 0.0
+            }
+            score = titleSim * 0.92
         }
 
-        if item.artworkUrl100 != nil {
+        // Small penalty for obvious remixes/covers if query didn't ask for them
+        let lowerCand = "\(candidateTitle) \(candidateArtist)".lowercased()
+        let lowerQuery = "\(targetTitle) \(targetArtist ?? "")".lowercased()
+        if (lowerCand.contains("remix") && !lowerQuery.contains("remix")) ||
+           (lowerCand.contains("karaoke") && !lowerQuery.contains("karaoke")) ||
+           (lowerCand.contains("cover") && !lowerQuery.contains("cover")) {
+            score -= 0.18
+        }
+
+        if hasArtwork {
             score += 0.02
         }
-        return min(1.0, score)
+        return min(1.0, max(0.0, score))
+    }
+
+    static func phoneticSkeleton(_ text: String) -> String {
+        let map: [Character: String] = [
+            "ا": "a", "أ": "a", "إ": "a", "آ": "a", "ى": "a", "ء": "", "ؤ": "w", "ئ": "y",
+            "ب": "b", "ت": "t", "ث": "s", "ج": "g", "ح": "h", "خ": "kh", "د": "d", "ذ": "z",
+            "ر": "r", "ز": "z", "س": "s", "ش": "sh", "ص": "s", "ض": "d", "ط": "t", "ظ": "z",
+            "ع": "a", "غ": "gh", "ف": "f", "ق": "k", "ك": "k", "ل": "l", "م": "m", "ن": "n",
+            "ه": "h", "ة": "h", "و": "w", "ي": "y"
+        ]
+        let lower = text.lowercased()
+        var mapped = ""
+        mapped.reserveCapacity(lower.count)
+        for scalar in lower.unicodeScalars {
+            if (0x064B...0x065F).contains(scalar.value) { continue } // strip tashkeel
+            let ch = Character(scalar)
+            if let rep = map[ch] {
+                mapped.append(rep)
+            } else if scalar.properties.isAlphabetic || CharacterSet.decimalDigits.contains(scalar) {
+                mapped.append(ch)
+            }
+        }
+        mapped = mapped
+            .replacingOccurrences(of: "ph", with: "f")
+            .replacingOccurrences(of: "kh", with: "x")
+            .replacingOccurrences(of: "gh", with: "q")
+            .replacingOccurrences(of: "sh", with: "$")
+            .replacingOccurrences(of: "oo", with: "w")
+            .replacingOccurrences(of: "ou", with: "w")
+            .replacingOccurrences(of: "ee", with: "y")
+            .replacingOccurrences(of: "ie", with: "y")
+            .replacingOccurrences(of: "j", with: "g")
+            .replacingOccurrences(of: "q", with: "k")
+            .replacingOccurrences(of: "c", with: "k")
+            .replacingOccurrences(of: "z", with: "s")
+
+        // Strip vowels/h and collapse repeated consonants
+        var result = ""
+        var last: Character?
+        for ch in mapped {
+            if ch == "a" || ch == "e" || ch == "i" || ch == "o" || ch == "u" || ch == "h" { continue }
+            if ch != last {
+                result.append(ch)
+                last = ch
+            }
+        }
+        return result
+    }
+
+    static func phoneticSimilarity(_ a: String, _ b: String) -> Double {
+        let sa = Array(phoneticSkeleton(a))
+        let sb = Array(phoneticSkeleton(b))
+        guard !sa.isEmpty, !sb.isEmpty else { return 0.0 }
+        if sa == sb { return 1.0 }
+        let m = sa.count
+        let n = sb.count
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in 0..<m {
+            for j in 0..<n {
+                if sa[i] == sb[j] {
+                    dp[i + 1][j + 1] = dp[i][j] + 1
+                } else {
+                    dp[i + 1][j + 1] = max(dp[i][j + 1], dp[i + 1][j])
+                }
+            }
+        }
+        return (2.0 * Double(dp[m][n])) / Double(m + n)
+    }
+
+    static func containsArabic(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
     }
 
     static func normalizedTokens(_ text: String) -> Set<String> {
@@ -259,17 +462,24 @@ enum iTunesMetadataService {
         return Double(inter) / Double(denom)
     }
 
-    static func downloadJPEG(from url: URL) async throws -> Data? {
+    static func downloadJPEG(from url: URL, referer: URL? = nil) async throws -> Data? {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+        if let referer {
+            request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
+        }
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty else {
             return nil
         }
-        // Re-encode via UIImage to guarantee standard JPEG bytes for ID3v2.3 APIC
+        // Re-encode via UIImage (converts WebP/PNG/JPEG -> standard JPEG bytes for ID3v2.3 APIC)
         if let img = UIImage(data: data) {
-            return img.jpegData(compressionQuality: 0.88)
+            return img.jpegData(compressionQuality: 0.90)
         }
-        return data
+        return nil
     }
 }
