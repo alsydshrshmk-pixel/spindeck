@@ -17,6 +17,8 @@ final class NowPlayingManager {
     var onPlay: (() -> Void)?
     var onPause: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
+    var onNextTrack: (() -> Void)?
+    var onPreviousTrack: (() -> Void)?
     var onSeek: ((TimeInterval) -> Void)?
     var onSkipForward: ((TimeInterval) -> Void)?
     var onSkipBackward: ((TimeInterval) -> Void)?
@@ -47,6 +49,22 @@ final class NowPlayingManager {
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onTogglePlayPause?()
+            }
+            return .success
+        }
+
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onNextTrack?()
+            }
+            return .success
+        }
+
+        commandCenter.previousTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onPreviousTrack?()
             }
             return .success
         }

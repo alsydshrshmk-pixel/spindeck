@@ -482,6 +482,7 @@ final class DeckController: ObservableObject, Identifiable {
     var onVolumeNeedsUpdate: (() -> Void)?
     var onBeforePlay: (() -> Void)?
     var onStateChanged: (() -> Void)?
+    var onTrackEnded: (() -> Void)?
 
     private var currentMixTrack: RawStereoTrack?
     private var currentTrackCacheKey: String = ""
@@ -891,13 +892,14 @@ final class DeckController: ObservableObject, Identifiable {
         onStateChanged?()
     }
 
-    func updateTrackMetadata(fileKey: String, title: String, artist: String, artworkPath: String?) {
-        guard var current = track, current.sourceFileKey == fileKey else { return }
+    func updateTrackMetadata(oldKey: String, newKey: String, title: String, artist: String, artworkPath: String?) {
+        guard var current = track, current.sourceFileKey == oldKey else { return }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         current.title = cleanTitle.isEmpty ? current.title : cleanTitle
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         current.artist = cleanArtist.isEmpty ? "SpinDeck Audio" : cleanArtist
         current.artworkPath = artworkPath
+        current.sourceFileKey = newKey
         track = current
         onStateChanged?()
     }
@@ -1127,6 +1129,7 @@ final class DeckController: ObservableObject, Identifiable {
         if ended {
             isPlaying = false
             currentTime = 0
+            onTrackEnded?()
         } else if playing {
             currentTime = min(duration, max(0, head / sampleRate))
             let rpm = 33.33 * Double(playbackRate)

@@ -5,25 +5,48 @@ import UIKit
 struct TrackMetadata: Codable, Equatable {
     var title: String
     var artist: String
+    var album: String?
     var artworkFilename: String?
 }
 
+struct UserPlaylist: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var trackKeys: [String] = []
+}
+
+private struct LibraryPreferences: Codable {
+    var favoriteKeys: [String] = []
+    var playlists: [UserPlaylist] = []
+}
+
 struct LibraryTrackItem: Identifiable, Equatable {
-    let id: URL
+    let id: String // filename key (stable across UI refreshes)
     let url: URL
     let title: String
     let artist: String
+    let album: String?
     let artworkPath: String?
     let fileExtension: String
     let fileSizeText: String
     let modifiedDate: Date
 }
 
+struct MetadataSaveResult {
+    let oldKey: String
+    let newKey: String
+    let newURL: URL
+    let metadata: TrackMetadata
+    let embeddedInFile: Bool
+}
+
 /// Manages songs stored in Documents/ (visible in Files -> On My iPhone -> SpinDeck),
-/// persists every imported file, and stores user-edited title / artist / cover art.
+/// writes REAL ID3v2.3 tags & renames `.mp3` files on disk, and persists Favorites & Playlists.
 @MainActor
 final class TrackLibraryStore: ObservableObject {
     @Published var savedTracks: [LibraryTrackItem] = []
+    @Published var favoriteKeys: Set<String> = []
+    @Published var playlists: [UserPlaylist] = []
 
     private var metadataMap: [String: TrackMetadata] = [:]
 
@@ -51,6 +74,10 @@ final class TrackLibraryStore: ObservableObject {
         tracksDirectory.appendingPathComponent("metadata.json")
     }
 
+    private static var prefsFileURL: URL {
+        tracksDirectory.appendingPathComponent("library_prefs.json")
+    }
+
     private static let supportedExtensions: Set<String> = [
         "mp3", "m4a", "wav", "aiff", "aif", "aac", "flac", "caf",
         "alac", "mp4", "mov", "m4r", "3gp", "ogg", "opus", "webm", "wma"
@@ -60,6 +87,7 @@ final class TrackLibraryStore: ObservableObject {
         _ = Self.tracksDirectory
         _ = Self.artworkDirectory
         loadMetadata()
+        loadPrefs()
         refresh()
     }
 
@@ -83,6 +111,10 @@ final class TrackLibraryStore: ObservableObject {
         return "SpinDeck Audio"
     }
 
+    func displayAlbum(for url: URL) -> String? {
+        metadataMap[metadataKey(for: url)]?.album
+    }
+
     func artworkURL(for url: URL) -> URL? {
         let key = metadataKey(for: url)
         guard let filename = metadataMap[key]?.artworkFilename else { return nil }
@@ -90,63 +122,198 @@ final class TrackLibraryStore: ObservableObject {
         return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
     }
 
-    func artworkImage(for url: URL) -> UIImage? {
-        guard let artURL = artworkURL(for: url) else { return nil }
-        return UIImage(contentsOfFile: artURL.path)
+    func artworkPath(for meta: TrackMetadata) -> String? {
+        guard let filename = meta.artworkFilename else { return nil }
+        let fileURL = Self.artworkDirectory.appendingPathComponent(filename)
+        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL.path : nil
     }
 
+    // MARK: - Favorites & Playlists
+
+    func isFavorite(key: String) -> Bool {
+        favoriteKeys.contains(key)
+    }
+
+    func toggleFavorite(key: String) {
+        if favoriteKeys.contains(key) {
+            favoriteKeys.remove(key)
+        } else {
+            favoriteKeys.insert(key)
+        }
+        persistPrefs()
+    }
+
+    func createPlaylist(name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        playlists.append(UserPlaylist(name: clean))
+        persistPrefs()
+    }
+
+    func deletePlaylist(_ playlist: UserPlaylist) {
+        playlists.removeAll { $0.id == playlist.id }
+        persistPrefs()
+    }
+
+    func addTrack(_ trackKey: String, to playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        if !playlists[idx].trackKeys.contains(trackKey) {
+            playlists[idx].trackKeys.append(trackKey)
+            persistPrefs()
+        }
+    }
+
+    func removeTrack(_ trackKey: String, from playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        playlists[idx].trackKeys.removeAll { $0 == trackKey }
+        persistPrefs()
+    }
+
+    func tracks(in playlist: UserPlaylist) -> [LibraryTrackItem] {
+        let lookup = Dictionary(savedTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return playlist.trackKeys.compactMap { lookup[$0] }
+    }
+
+    var favoriteTracks: [LibraryTrackItem] {
+        savedTracks.filter { favoriteKeys.contains($0.id) }
+    }
+
+    // MARK: - Save Metadata + Real File Rename + Embedded ID3v2.3 Writing
+
+    @discardableResult
     func saveMetadata(
         for url: URL,
         title: String,
         artist: String,
+        album: String? = nil,
         newArtwork: UIImage?,
-        removeExistingArtwork: Bool
-    ) -> TrackMetadata {
-        let key = metadataKey(for: url)
-        var existing = metadataMap[key] ?? TrackMetadata(
+        removeExistingArtwork: Bool,
+        writeToAudioFile: Bool = true
+    ) -> MetadataSaveResult {
+        let fm = FileManager.default
+        let oldKey = metadataKey(for: url)
+        var existing = metadataMap[oldKey] ?? TrackMetadata(
             title: url.deletingPathExtension().lastPathComponent,
             artist: "SpinDeck Audio",
+            album: nil,
             artworkFilename: nil
         )
 
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         existing.title = cleanTitle.isEmpty ? url.deletingPathExtension().lastPathComponent : cleanTitle
-        existing.artist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        existing.artist = cleanArtist
+        if let album {
+            existing.album = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
+        // Update cover art cache JPEG
+        var artworkJPEGForEmbed: Data?
         if removeExistingArtwork {
             if let old = existing.artworkFilename {
-                try? FileManager.default.removeItem(at: Self.artworkDirectory.appendingPathComponent(old))
+                try? fm.removeItem(at: Self.artworkDirectory.appendingPathComponent(old))
             }
             existing.artworkFilename = nil
         }
 
         if let newArtwork {
             if let old = existing.artworkFilename {
-                try? FileManager.default.removeItem(at: Self.artworkDirectory.appendingPathComponent(old))
+                try? fm.removeItem(at: Self.artworkDirectory.appendingPathComponent(old))
             }
             let resized = Self.downscaleImage(newArtwork, maxSide: 640)
-            if let jpeg = resized.jpegData(compressionQuality: 0.85) {
+            if let jpeg = resized.jpegData(compressionQuality: 0.86) {
+                artworkJPEGForEmbed = jpeg
                 let filename = "art_\(UUID().uuidString).jpg"
                 let dest = Self.artworkDirectory.appendingPathComponent(filename)
-                do {
-                    try jpeg.write(to: dest, options: .atomic)
-                    existing.artworkFilename = filename
-                } catch {
-                    // Keep prior artwork if disk write fails
+                try? jpeg.write(to: dest, options: .atomic)
+                existing.artworkFilename = filename
+            }
+        } else if !removeExistingArtwork, let currentArt = existing.artworkFilename {
+            let artURL = Self.artworkDirectory.appendingPathComponent(currentArt)
+            artworkJPEGForEmbed = try? Data(contentsOf: artURL)
+        }
+
+        // Rename real audio file inside Documents/ / Tracks/ so iOS Files app displays the new name!
+        var finalURL = url
+        var embeddedInFile = false
+        if writeToAudioFile && fm.fileExists(atPath: url.path) {
+            let docsPath = Self.documentsDirectory.standardizedFileURL.path
+            if url.standardizedFileURL.path.hasPrefix(docsPath) {
+                let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension
+                let desiredBase: String
+                if !cleanArtist.isEmpty && cleanArtist != "SpinDeck Audio" && cleanArtist != "Unknown Artist" {
+                    desiredBase = AlbumatyDownloader.sanitizeFilename("\(cleanArtist) - \(existing.title)")
+                } else {
+                    desiredBase = AlbumatyDownloader.sanitizeFilename(existing.title)
                 }
+                let dir = url.deletingLastPathComponent()
+                var candidate = dir.appendingPathComponent("\(desiredBase).\(ext)")
+                if candidate.standardizedFileURL.path != url.standardizedFileURL.path {
+                    var idx = 2
+                    while fm.fileExists(atPath: candidate.path) && candidate.standardizedFileURL.path != url.standardizedFileURL.path {
+                        candidate = dir.appendingPathComponent("\(desiredBase) (\(idx)).\(ext)")
+                        idx += 1
+                    }
+                    if (try? fm.moveItem(at: url, to: candidate)) != nil {
+                        finalURL = candidate
+                    }
+                }
+            }
+
+            // Write real ID3v2.3 tags + cover art directly into .mp3 file on disk!
+            if let ok = try? AudioTagWriter.embedID3v23(
+                into: finalURL,
+                title: existing.title,
+                artist: existing.artist,
+                album: existing.album,
+                artworkJPEG: artworkJPEGForEmbed
+            ) {
+                embeddedInFile = ok
             }
         }
 
-        metadataMap[key] = existing
+        let newKey = metadataKey(for: finalURL)
+        if newKey != oldKey {
+            metadataMap.removeValue(forKey: oldKey)
+            // Keep favorites & playlists linked to the renamed file
+            if favoriteKeys.contains(oldKey) {
+                favoriteKeys.remove(oldKey)
+                favoriteKeys.insert(newKey)
+            }
+            for i in 0..<playlists.count {
+                playlists[i].trackKeys = playlists[i].trackKeys.map { $0 == oldKey ? newKey : $0 }
+            }
+            persistPrefs()
+        }
+
+        metadataMap[newKey] = existing
         persistMetadata()
         refresh()
-        return existing
+
+        return MetadataSaveResult(
+            oldKey: oldKey,
+            newKey: newKey,
+            newURL: finalURL,
+            metadata: existing,
+            embeddedInFile: embeddedInFile
+        )
     }
 
-    func artworkPath(for meta: TrackMetadata) -> String? {
-        guard let filename = meta.artworkFilename else { return nil }
-        let fileURL = Self.artworkDirectory.appendingPathComponent(filename)
-        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL.path : nil
+    /// Reads any existing embedded metadata from an imported file if no override is stored yet.
+    func importEmbeddedMetadataIfNeeded(for url: URL) async {
+        let key = metadataKey(for: url)
+        guard metadataMap[key] == nil else { return }
+        let embedded = await AudioTagWriter.readMetadata(from: url)
+        guard embedded.title != nil || embedded.artist != nil || embedded.artwork != nil else { return }
+        _ = saveMetadata(
+            for: url,
+            title: embedded.title ?? url.deletingPathExtension().lastPathComponent,
+            artist: embedded.artist ?? "SpinDeck Audio",
+            album: embedded.album,
+            newArtwork: embedded.artwork,
+            removeExistingArtwork: false,
+            writeToAudioFile: false
+        )
     }
 
     func refresh() {
@@ -161,7 +328,8 @@ final class TrackLibraryStore: ObservableObject {
             ) else { continue }
 
             for url in urls {
-                if url.lastPathComponent == "metadata.json" { continue }
+                let name = url.lastPathComponent
+                if name == "metadata.json" || name == "library_prefs.json" || name.hasPrefix(".tag_") { continue }
                 let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
                 guard values?.isRegularFile == true else { continue }
                 let ext = url.pathExtension.lowercased()
@@ -178,10 +346,11 @@ final class TrackLibraryStore: ObservableObject {
             let modDate = values?.contentModificationDate ?? Date.distantPast
             let artURL = artworkURL(for: url)
             return LibraryTrackItem(
-                id: url,
+                id: metadataKey(for: url),
                 url: url,
                 title: displayTitle(for: url),
                 artist: displayArtist(for: url),
+                album: displayAlbum(for: url),
                 artworkPath: artURL?.path,
                 fileExtension: url.pathExtension.uppercased(),
                 fileSizeText: sizeText,
@@ -252,12 +421,17 @@ final class TrackLibraryStore: ObservableObject {
     }
 
     func deleteTrack(_ item: LibraryTrackItem) {
-        let key = metadataKey(for: item.url)
+        let key = item.id
         if let old = metadataMap[key]?.artworkFilename {
             try? FileManager.default.removeItem(at: Self.artworkDirectory.appendingPathComponent(old))
         }
         metadataMap.removeValue(forKey: key)
+        favoriteKeys.remove(key)
+        for i in 0..<playlists.count {
+            playlists[i].trackKeys.removeAll { $0 == key }
+        }
         persistMetadata()
+        persistPrefs()
         try? FileManager.default.removeItem(at: item.url)
         refresh()
     }
@@ -273,6 +447,21 @@ final class TrackLibraryStore: ObservableObject {
     private func persistMetadata() {
         guard let data = try? JSONEncoder().encode(metadataMap) else { return }
         try? data.write(to: Self.metadataFileURL, options: .atomic)
+    }
+
+    private func loadPrefs() {
+        guard let data = try? Data(contentsOf: Self.prefsFileURL),
+              let decoded = try? JSONDecoder().decode(LibraryPreferences.self, from: data) else {
+            return
+        }
+        favoriteKeys = Set(decoded.favoriteKeys)
+        playlists = decoded.playlists
+    }
+
+    private func persistPrefs() {
+        let prefs = LibraryPreferences(favoriteKeys: Array(favoriteKeys), playlists: playlists)
+        guard let data = try? JSONEncoder().encode(prefs) else { return }
+        try? data.write(to: Self.prefsFileURL, options: .atomic)
     }
 
     private static func downscaleImage(_ image: UIImage, maxSide: CGFloat) -> UIImage {

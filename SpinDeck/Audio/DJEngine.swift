@@ -2,6 +2,27 @@ import AVFoundation
 import Combine
 import Foundation
 
+enum RepeatMode: String, CaseIterable {
+    case off
+    case all
+    case one
+
+    var iconName: String {
+        switch self {
+        case .off, .all: return "repeat"
+        case .one: return "repeat.1"
+        }
+    }
+
+    var next: RepeatMode {
+        switch self {
+        case .off: return .all
+        case .all: return .one
+        case .one: return .off
+        }
+    }
+}
+
 @MainActor
 final class DJEngine: ObservableObject {
     let deckA = DeckController(id: .a)
@@ -22,12 +43,19 @@ final class DJEngine: ObservableObject {
 
     @Published var audioErrorMessage: String?
 
+    // Daily Music Player Queue State
+    @Published var playbackQueue: [LibraryTrackItem] = []
+    @Published var currentQueueIndex: Int = -1
+    @Published var isShuffleEnabled: Bool = false
+    @Published var repeatMode: RepeatMode = .off
+
     private let engine = AVAudioEngine()
     private let mainMixer = AVAudioMixerNode()
     private var displayTimer: Timer?
     private var lastTickDate = Date()
     private var lastNowPlayingSync = Date.distantPast
     private var lastActiveDeckID: DeckID = .a
+    private var queueLoadGeneration: Int = 0
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -105,6 +133,10 @@ final class DJEngine: ObservableObject {
             if self?.deckB.isPlaying == true { self?.lastActiveDeckID = .b }
             self?.pushNowPlayingUpdate()
         }
+        deckA.onTrackEnded = { [weak self] in
+            guard let self else { return }
+            self.handleDeckATrackEnded()
+        }
     }
 
     private func setupNowPlaying() {
@@ -127,6 +159,12 @@ final class DJEngine: ObservableObject {
                 self.activeDeck().play()
             }
         }
+        nowPlaying.onNextTrack = { [weak self] in
+            self?.playNextTrack(autoAdvance: false)
+        }
+        nowPlaying.onPreviousTrack = { [weak self] in
+            self?.playPreviousTrack()
+        }
         nowPlaying.onSeek = { [weak self] targetTime in
             self?.activeDeck().seek(to: targetTime)
         }
@@ -140,6 +178,209 @@ final class DJEngine: ObservableObject {
             let deck = self.activeDeck()
             deck.seek(to: deck.currentTime - interval)
         }
+    }
+
+    // MARK: - Queue & Daily Player Transport
+
+    var currentQueueItem: LibraryTrackItem? {
+        guard currentQueueIndex >= 0 && currentQueueIndex < playbackQueue.count else { return nil }
+        let item = playbackQueue[currentQueueIndex]
+        if deckA.track?.sourceFileKey == item.id {
+            return item
+        }
+        return nil
+    }
+
+    func playFromLibrary(_ item: LibraryTrackItem, in list: [LibraryTrackItem]) {
+        let queue = list.isEmpty ? [item] : list
+        playbackQueue = queue
+        if let idx = queue.firstIndex(where: { $0.id == item.id }) {
+            currentQueueIndex = idx
+        } else {
+            playbackQueue.insert(item, at: 0)
+            currentQueueIndex = 0
+        }
+        loadQueueItem(item, autoplay: true, focusDeckA: true)
+    }
+
+    func playQueueItem(at index: Int) {
+        guard index >= 0 && index < playbackQueue.count else { return }
+        currentQueueIndex = index
+        loadQueueItem(playbackQueue[index], autoplay: true, focusDeckA: true)
+    }
+
+    func removeQueueItem(at index: Int) {
+        guard index >= 0 && index < playbackQueue.count else { return }
+        playbackQueue.remove(at: index)
+        if playbackQueue.isEmpty {
+            currentQueueIndex = -1
+        } else if index < currentQueueIndex {
+            currentQueueIndex -= 1
+        } else if index == currentQueueIndex {
+            currentQueueIndex = min(currentQueueIndex, playbackQueue.count - 1)
+        }
+    }
+
+    func toggleShuffle() {
+        isShuffleEnabled.toggle()
+    }
+
+    func cycleRepeatMode() {
+        repeatMode = repeatMode.next
+    }
+
+    func playNextTrack(autoAdvance: Bool) {
+        guard !playbackQueue.isEmpty else {
+            // In standalone DJ mode with no queue, restart current track if repeat-one is active
+            if repeatMode == .one && autoAdvance {
+                deckA.seek(to: 0)
+                deckA.play()
+            }
+            return
+        }
+
+        if autoAdvance && repeatMode == .one {
+            deckA.seek(to: 0)
+            deckA.play()
+            return
+        }
+
+        let nextIndex: Int
+        if isShuffleEnabled && playbackQueue.count > 1 {
+            var candidate = currentQueueIndex
+            var tries = 0
+            while candidate == currentQueueIndex && tries < 8 {
+                candidate = Int.random(in: 0..<playbackQueue.count)
+                tries += 1
+            }
+            nextIndex = candidate
+        } else if currentQueueIndex + 1 < playbackQueue.count {
+            nextIndex = currentQueueIndex + 1
+        } else if repeatMode == .all || !autoAdvance {
+            nextIndex = 0
+        } else {
+            // Reached end of queue with repeat off
+            pushNowPlayingUpdate()
+            return
+        }
+
+        currentQueueIndex = nextIndex
+        loadQueueItem(playbackQueue[nextIndex], autoplay: true, focusDeckA: true)
+    }
+
+    func playPreviousTrack() {
+        let deck = activeDeck()
+        if deck.currentTime > 3.0 || playbackQueue.isEmpty {
+            deck.seek(to: 0)
+            return
+        }
+
+        let prevIndex: Int
+        if isShuffleEnabled && playbackQueue.count > 1 {
+            var candidate = currentQueueIndex
+            var tries = 0
+            while candidate == currentQueueIndex && tries < 8 {
+                candidate = Int.random(in: 0..<playbackQueue.count)
+                tries += 1
+            }
+            prevIndex = candidate
+        } else if currentQueueIndex > 0 {
+            prevIndex = currentQueueIndex - 1
+        } else if repeatMode == .all {
+            prevIndex = playbackQueue.count - 1
+        } else {
+            deck.seek(to: 0)
+            return
+        }
+
+        currentQueueIndex = prevIndex
+        loadQueueItem(playbackQueue[prevIndex], autoplay: true, focusDeckA: true)
+    }
+
+    private func handleDeckATrackEnded() {
+        // Only auto-advance when deck A is playing a track from the active Player queue (never hijack dual-deck DJ mix)
+        guard !deckB.isPlaying,
+              !playbackQueue.isEmpty,
+              currentQueueIndex >= 0,
+              currentQueueIndex < playbackQueue.count,
+              deckA.track?.sourceFileKey == playbackQueue[currentQueueIndex].id else {
+            pushNowPlayingUpdate()
+            return
+        }
+        playNextTrack(autoAdvance: true)
+    }
+
+    private func loadQueueItem(_ item: LibraryTrackItem, autoplay: Bool, focusDeckA: Bool) {
+        queueLoadGeneration += 1
+        let gen = queueLoadGeneration
+
+        if focusDeckA {
+            if deckB.isPlaying { deckB.pause() }
+            if crossfader > -0.95 { crossfader = -1.0 }
+            if deckA.channelVolume < 0.1 { deckA.channelVolume = 0.85 }
+            lastActiveDeckID = .a
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.deckA.loadFile(
+                    url: item.url,
+                    displayTitle: item.title,
+                    displayArtist: item.artist,
+                    artworkPath: item.artworkPath,
+                    sourceFileKey: item.id
+                )
+                guard self.queueLoadGeneration == gen else { return }
+                if autoplay {
+                    self.deckA.play()
+                }
+                self.pushNowPlayingUpdate()
+            } catch {
+                guard self.queueLoadGeneration == gen else { return }
+                self.audioErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Keeps Deck A, Deck B, the active Player queue, and Lock Screen metadata synchronized after edits/renames.
+    func syncQueueMetadata(_ result: MetadataSaveResult) {
+        let artPath: String? = result.metadata.artworkFilename.map {
+            TrackLibraryStore.artworkDirectory.appendingPathComponent($0).path
+        }
+
+        deckA.updateTrackMetadata(
+            oldKey: result.oldKey,
+            newKey: result.newKey,
+            title: result.metadata.title,
+            artist: result.metadata.artist,
+            artworkPath: artPath
+        )
+        deckB.updateTrackMetadata(
+            oldKey: result.oldKey,
+            newKey: result.newKey,
+            title: result.metadata.title,
+            artist: result.metadata.artist,
+            artworkPath: artPath
+        )
+
+        for i in 0..<playbackQueue.count {
+            if playbackQueue[i].id == result.oldKey {
+                let old = playbackQueue[i]
+                playbackQueue[i] = LibraryTrackItem(
+                    id: result.newKey,
+                    url: result.newURL,
+                    title: result.metadata.title,
+                    artist: result.metadata.artist.isEmpty ? "SpinDeck Audio" : result.metadata.artist,
+                    album: result.metadata.album ?? old.album,
+                    artworkPath: artPath,
+                    fileExtension: result.newURL.pathExtension.uppercased(),
+                    fileSizeText: old.fileSizeText,
+                    modifiedDate: Date()
+                )
+            }
+        }
+        pushNowPlayingUpdate()
     }
 
     private func activeDeck() -> DeckController {

@@ -8,8 +8,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     PRODUCT_BUNDLE_IDENTIFIER: com.spindeck.dj
-    MARKETING_VERSION: "1.5.0"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "7"
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_FILE: SpinDeck/Info.plist
     INFOPLIST_KEY_CFBundleDisplayName: SpinDeck
