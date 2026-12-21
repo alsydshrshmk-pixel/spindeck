@@ -23,25 +23,38 @@ struct DeckView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Track Header: Mini spinning disc, Title, BPM badge, Direct Files & Library buttons
+            // Track Header: Cover Art / Badge, Title, Artist, BPM badge, Direct Files & Library buttons
             HStack(spacing: 9) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [deck.id.accentColor, deck.id.secondaryColor],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
+                if let artPath = deck.track?.artworkPath, let artImg = UIImage(contentsOfFile: artPath) {
+                    Image(uiImage: artImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(deck.id.accentColor.opacity(deck.isPlaying ? 0.9 : 0.45), lineWidth: 1.2)
                         )
-                        .frame(width: 28, height: 28)
-                        .shadow(color: deck.isPlaying ? deck.id.accentColor.opacity(0.6) : .clear, radius: 5)
-                    Circle()
-                        .fill(Color.black.opacity(0.75))
-                        .frame(width: 10, height: 10)
-                    Text(deck.id.rawValue)
-                        .font(.system(size: 8, weight: .black, design: .monospaced))
-                        .foregroundColor(.white)
+                        .shadow(color: deck.isPlaying ? deck.id.accentColor.opacity(0.5) : .clear, radius: 5)
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [deck.id.accentColor, deck.id.secondaryColor],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 30, height: 30)
+                            .shadow(color: deck.isPlaying ? deck.id.accentColor.opacity(0.6) : .clear, radius: 5)
+                        Circle()
+                            .fill(Color.black.opacity(0.75))
+                            .frame(width: 11, height: 11)
+                        Text(deck.id.rawValue)
+                            .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                            .foregroundColor(.white)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -56,13 +69,22 @@ struct DeckView: View {
                             .foregroundColor(.white)
                             .lineLimit(1)
                     }
-                    HStack(spacing: 6) {
-                        Text(formatTime(deck.currentTime) + " / " + formatTime(deck.duration))
-                            .font(.system(size: 10, design: .monospaced))
+                    HStack(spacing: 5) {
+                        if let artist = deck.track?.artist, !artist.isEmpty, artist != "SpinDeck Audio" {
+                            Text(artist)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.65))
+                                .lineLimit(1)
+                            Text("•")
+                                .font(.system(size: 9))
+                                .foregroundColor(.white.opacity(0.35))
+                        }
+                        Text(formatTime(deck.currentTime) + "/" + formatTime(deck.duration))
+                            .font(.system(size: 9.5, design: .monospaced))
                             .foregroundColor(.white.opacity(0.55))
-                        Text(String(format: "%.1f BPM", deck.effectiveBPM))
-                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                            .padding(.horizontal, 5)
+                        Text(String(format: "%.0f BPM", deck.effectiveBPM))
+                            .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                            .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
                             .background(deck.id.accentColor.opacity(0.18))
                             .foregroundColor(deck.id.accentColor)

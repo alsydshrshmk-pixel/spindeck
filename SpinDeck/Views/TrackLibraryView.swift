@@ -1,14 +1,17 @@
 import SwiftUI
+import UIKit
 
 struct TrackLibraryView: View {
     let targetDeck: DeckID
     @ObservedObject var libraryStore: TrackLibraryStore
     let onPickFromFiles: () -> Void
     let onPickFromMusicApp: () -> Void
-    let onSelectURL: (URL) -> Void
+    let onSelectTrack: (LibraryTrackItem) -> Void
     let onSelectDemo: (DemoTrackPreset) -> Void
+    let onMetadataUpdated: (String, String, String, String?) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var editingItem: LibraryTrackItem?
 
     var body: some View {
         NavigationStack {
@@ -77,7 +80,7 @@ struct TrackLibraryView: View {
                         Text("IMPORT TO DECK \(targetDeck.rawValue)")
                     }
 
-                    // Saved Tracks (Documents/Tracks + On My iPhone -> SpinDeck)
+                    // Saved Tracks (with custom Cover Art, Title, Artist & Edit button)
                     Section {
                         if libraryStore.savedTracks.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
@@ -92,33 +95,61 @@ struct TrackLibraryView: View {
                             .listRowBackground(Color(white: 0.09))
                         } else {
                             ForEach(libraryStore.savedTracks) { item in
-                                Button {
-                                    onSelectURL(item.url)
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "waveform.circle.fill")
-                                            .font(.title3)
-                                            .foregroundColor(targetDeck.accentColor)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.title)
-                                                .font(.system(size: 14, weight: .medium))
-                                                .foregroundColor(.white)
-                                                .lineLimit(1)
-                                            Text("\(item.fileExtension) • \(item.fileSizeText)")
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundColor(.gray)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        onSelectTrack(item)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            trackArtworkThumbnail(path: item.artworkPath)
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.title)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundColor(.white)
+                                                    .lineLimit(1)
+                                                Text(item.artist)
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundColor(targetDeck.accentColor.opacity(0.85))
+                                                    .lineLimit(1)
+                                                Text("\(item.fileExtension) • \(item.fileSizeText)")
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundColor(.gray)
+                                            }
+                                            Spacer()
                                         }
-                                        Spacer()
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    // Edit Metadata (Cover Art, Title, Artist) Button
+                                    Button {
+                                        editingItem = item
+                                    } label: {
+                                        Image(systemName: "pencil")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .frame(width: 30, height: 30)
+                                            .background(Color.white.opacity(0.12))
+                                            .clipShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        onSelectTrack(item)
+                                        dismiss()
+                                    } label: {
                                         Text("LOAD")
-                                            .font(.system(size: 10, weight: .bold))
+                                            .font(.system(size: 10, weight: .black, design: .monospaced))
                                             .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
+                                            .padding(.vertical, 5)
                                             .background(targetDeck.accentColor.opacity(0.22))
                                             .foregroundColor(targetDeck.accentColor)
                                             .cornerRadius(6)
                                     }
+                                    .buttonStyle(.plain)
                                 }
+                                .padding(.vertical, 2)
                                 .listRowBackground(Color(white: 0.12))
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                     Button(role: .destructive) {
@@ -126,6 +157,14 @@ struct TrackLibraryView: View {
                                     } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
+                                }
+                                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                    Button {
+                                        editingItem = item
+                                    } label: {
+                                        Label("Edit", systemImage: "pencil")
+                                    }
+                                    .tint(.cyan)
                                 }
                             }
                         }
@@ -180,10 +219,51 @@ struct TrackLibraryView: View {
                     .foregroundColor(.white)
                 }
             }
+            .sheet(item: $editingItem) { item in
+                EditTrackMetadataView(item: item) { newTitle, newArtist, newArtwork, removeExisting in
+                    let saved = libraryStore.saveMetadata(
+                        for: item.url,
+                        title: newTitle,
+                        artist: newArtist,
+                        newArtwork: newArtwork,
+                        removeExistingArtwork: removeExisting
+                    )
+                    onMetadataUpdated(
+                        libraryStore.metadataKey(for: item.url),
+                        saved.title,
+                        saved.artist,
+                        libraryStore.artworkPath(for: saved)
+                    )
+                }
+            }
             .onAppear {
                 libraryStore.refresh()
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private func trackArtworkThumbnail(path: String?) -> some View {
+        if let path, let uiImage = UIImage(contentsOfFile: path) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(targetDeck.accentColor.opacity(0.45), lineWidth: 1)
+                )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(targetDeck.accentColor.opacity(0.14))
+                    .frame(width: 44, height: 44)
+                Image(systemName: "waveform.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(targetDeck.accentColor)
+            }
+        }
     }
 }

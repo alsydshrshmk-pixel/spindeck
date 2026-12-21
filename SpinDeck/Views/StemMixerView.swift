@@ -1,18 +1,19 @@
 import SwiftUI
 import UIKit
 
-/// Polished djay Neural Mix panel with selectable dual CoreML AI models:
-/// - Voc FT (best vocal isolation)
-/// - Inst HQ 3 (best instrumental / karaoke music isolation)
-/// plus optional HQ Denoise (shift-trick) toggle, clean progress bar, and instant Live DSP fallback.
+/// Streamlined Hybrid AI Neural Mix panel:
+/// One single SPLIT button automatically runs:
+/// - Vocals stem  <- UVR-MDX-NET-Voc_FT (best vocal clarity)
+/// - Music stem   <- UVR-MDX-NET-Inst_HQ_3 (best instrumental clarity)
 struct StemMixerView: View {
     @ObservedObject var deck: DeckController
 
     private var statusText: String {
         if deck.isSeparatingStems {
-            return "\(deck.selectedStemModel.shortName.uppercased()) \(Int((deck.stemSeparationProgress * 100).rounded()))%"
-        } else if deck.isAIStemsReady, let active = deck.activeAIModel {
-            return "\(active.shortName.uppercased()) READY"
+            let pct = Int((deck.stemSeparationProgress * 100).rounded())
+            return "\(deck.stemPhaseLabel.isEmpty ? "AI" : deck.stemPhaseLabel) \(pct)%"
+        } else if deck.isAIStemsReady {
+            return "DUAL AI READY"
         } else {
             return "LIVE DSP"
         }
@@ -26,133 +27,86 @@ struct StemMixerView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            // Tier 1: Title, Status Pill, HQ Denoise Toggle
+            // Tier 1: Title, Status Pill, HQ Denoise Toggle & Single Hybrid SPLIT Button
             HStack(spacing: 6) {
-                Label("AI NEURAL MIX", systemImage: "waveform.and.mic")
-                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.92))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Label("AI NEURAL MIX", systemImage: "waveform.and.mic")
+                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.92))
 
-                Text(statusText)
-                    .font(.system(size: 7.5, weight: .black, design: .monospaced))
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 2)
-                    .background(statusColor.opacity(0.20))
-                    .foregroundColor(statusColor)
-                    .cornerRadius(4)
+                        Text(statusText)
+                            .font(.system(size: 7.2, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(statusColor.opacity(0.20))
+                            .foregroundColor(statusColor)
+                            .cornerRadius(4)
+                            .lineLimit(1)
+                    }
 
-                Spacer()
+                    Text("Vocals: Voc FT • Music: Inst HQ 3")
+                        .font(.system(size: 7.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.42))
+                }
 
-                // Compact HQ Denoise (Shift-Trick) toggle chip
+                Spacer(minLength: 4)
+
+                // HQ Denoise (Shift-Trick) toggle chip
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     deck.useStemDenoise.toggle()
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2.5) {
                         Image(systemName: deck.useStemDenoise ? "sparkles" : "bolt.fill")
                             .font(.system(size: 8))
-                        Text(deck.useStemDenoise ? "HQ ON" : "FAST")
+                        Text(deck.useStemDenoise ? "HQ" : "FAST")
                             .font(.system(size: 7.5, weight: .black, design: .monospaced))
                     }
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
                     .background(deck.useStemDenoise ? Color.purple.opacity(0.45) : Color.white.opacity(0.08))
                     .foregroundColor(deck.useStemDenoise ? .white : .gray)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(deck.useStemDenoise ? Color.purple.opacity(0.85) : Color.white.opacity(0.10), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(deck.useStemDenoise ? Color.purple.opacity(0.8) : Color.white.opacity(0.10), lineWidth: 0.8)
                     )
-                    .cornerRadius(5)
+                    .cornerRadius(6)
                 }
                 .disabled(deck.isSeparatingStems)
-            }
 
-            // Tier 2: Dual AI Model Picker (Voc FT vs Inst HQ 3) + Action Button
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    ForEach(StemModelOption.allCases) { option in
-                        let isSelected = deck.selectedStemModel == option
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            deck.selectedStemModel = option
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: option.iconName)
-                                    .font(.system(size: 9))
-                                VStack(alignment: .leading, spacing: 0.5) {
-                                    Text(option.shortName)
-                                        .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                                    Text(option.badgeText)
-                                        .font(.system(size: 7, weight: .semibold))
-                                        .opacity(0.75)
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 5)
-                            .padding(.horizontal, 6)
-                            .background(
-                                isSelected
-                                    ? LinearGradient(
-                                        colors: option == .vocFT
-                                            ? [Color.pink.opacity(0.42), Color.purple.opacity(0.42)]
-                                            : [Color.cyan.opacity(0.40), Color.blue.opacity(0.40)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                    : LinearGradient(
-                                        colors: [Color.white.opacity(0.05), Color.white.opacity(0.05)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                            )
-                            .foregroundColor(isSelected ? .white : .gray)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .stroke(
-                                        isSelected
-                                            ? (option == .vocFT ? Color.pink.opacity(0.7) : Color.cyan.opacity(0.7))
-                                            : Color.white.opacity(0.08),
-                                        lineWidth: 1
-                                    )
-                            )
-                            .cornerRadius(7)
-                        }
-                        .disabled(deck.isSeparatingStems)
-                    }
-                }
-
-                // AI Split Action Button
+                // Single One-Tap Hybrid AI Split button
                 if deck.isSeparatingStems {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8)
                             .fill(Color.cyan.opacity(0.16))
-                            .frame(width: 68, height: 32)
+                            .frame(width: 66, height: 28)
                         ProgressView()
-                            .scaleEffect(0.7)
+                            .scaleEffect(0.65)
                             .tint(.cyan)
                     }
                 } else {
-                    let alreadyReady = deck.isAIStemsReady && deck.activeAIModel == deck.selectedStemModel
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         deck.runAISeparation()
                     } label: {
                         HStack(spacing: 3) {
-                            Image(systemName: alreadyReady ? "checkmark.circle.fill" : "wand.and.stars")
-                                .font(.system(size: 10))
-                            Text(alreadyReady ? "READY" : "SPLIT")
-                                .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                            Image(systemName: deck.isAIStemsReady ? "checkmark.circle.fill" : "wand.and.stars")
+                                .font(.system(size: 9.5))
+                            Text(deck.isAIStemsReady ? "READY" : "SPLIT")
+                                .font(.system(size: 9, weight: .black, design: .monospaced))
                         }
-                        .frame(width: 68, height: 32)
+                        .frame(width: 66, height: 28)
                         .background(
-                            alreadyReady
-                                ? LinearGradient(colors: [Color.green.opacity(0.65), Color.teal.opacity(0.65)], startPoint: .leading, endPoint: .trailing)
+                            deck.isAIStemsReady
+                                ? LinearGradient(colors: [Color.green.opacity(0.68), Color.teal.opacity(0.68)], startPoint: .leading, endPoint: .trailing)
                                 : LinearGradient(colors: [Color.cyan, Color.purple], startPoint: .leading, endPoint: .trailing)
                         )
                         .foregroundColor(.white)
                         .cornerRadius(8)
-                        .shadow(color: alreadyReady ? .green.opacity(0.25) : .purple.opacity(0.35), radius: 4)
+                        .shadow(color: deck.isAIStemsReady ? .green.opacity(0.25) : .purple.opacity(0.35), radius: 4)
                     }
-                    .disabled(!deck.hasPlayableAudio || deck.isLoading || alreadyReady)
+                    .disabled(!deck.hasPlayableAudio || deck.isLoading || deck.isAIStemsReady)
                 }
             }
 
@@ -169,10 +123,11 @@ struct StemMixerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // Tier 3: Dual Vocals & Music Fader Bars + Quick Chips
+            // Tier 2: Dual Vocals (Voc FT) & Music (Inst HQ 3) Bars
             HStack(spacing: 8) {
                 stemBar(
                     title: "VOCALS",
+                    engineBadge: "Voc FT",
                     icon: "mic.fill",
                     value: $deck.vocalLevel,
                     colorA: .pink,
@@ -180,6 +135,7 @@ struct StemMixerView: View {
                 )
                 stemBar(
                     title: "MUSIC",
+                    engineBadge: "Inst HQ",
                     icon: "guitars.fill",
                     value: $deck.musicLevel,
                     colorA: .cyan,
@@ -187,6 +143,7 @@ struct StemMixerView: View {
                 )
             }
 
+            // Tier 3: Quick Isolation Buttons
             HStack(spacing: 5) {
                 quickChip(title: "FULL MIX", isSelected: deck.vocalLevel > 0.9 && deck.musicLevel > 0.9) {
                     deck.setStemMode(vocal: 1.0, music: 1.0)
@@ -215,7 +172,7 @@ struct StemMixerView: View {
         )
     }
 
-    private func stemBar(title: String, icon: String, value: Binding<Float>, colorA: Color, colorB: Color) -> some View {
+    private func stemBar(title: String, engineBadge: String, icon: String, value: Binding<Float>, colorA: Color, colorB: Color) -> some View {
         VStack(spacing: 3) {
             HStack(spacing: 3) {
                 Image(systemName: icon)
@@ -223,8 +180,15 @@ struct StemMixerView: View {
                     .foregroundColor(value.wrappedValue > 0.02 ? colorA : .gray)
                 Text(title)
                     .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.88))
-                Spacer()
+                    .foregroundColor(.white.opacity(0.9))
+                Text(engineBadge)
+                    .font(.system(size: 6.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 3.5)
+                    .padding(.vertical, 1)
+                    .background(colorA.opacity(0.18))
+                    .foregroundColor(colorA.opacity(0.95))
+                    .cornerRadius(3)
+                Spacer(minLength: 2)
                 Text("\(Int((value.wrappedValue * 100).rounded()))%")
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                     .foregroundColor(.white)

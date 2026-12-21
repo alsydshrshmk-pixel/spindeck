@@ -6,10 +6,14 @@ import Foundation
 final class DJEngine: ObservableObject {
     let deckA = DeckController(id: .a)
     let deckB = DeckController(id: .b)
+    let nowPlaying = NowPlayingManager()
 
     /// Crossfader: -1.0 (Full Deck A) ... 0.0 (Center) ... +1.0 (Full Deck B)
     @Published var crossfader: Float = 0.0 {
-        didSet { updateMixVolumes() }
+        didSet {
+            updateMixVolumes()
+            pushNowPlayingUpdate()
+        }
     }
 
     @Published var masterVolume: Float = 0.85 {
@@ -22,6 +26,8 @@ final class DJEngine: ObservableObject {
     private let mainMixer = AVAudioMixerNode()
     private var displayTimer: Timer?
     private var lastTickDate = Date()
+    private var lastNowPlayingSync = Date.distantPast
+    private var lastActiveDeckID: DeckID = .a
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -29,12 +35,14 @@ final class DJEngine: ObservableObject {
         setupAudioSession()
         setupEngineGraph()
         wireDeckCallbacks()
+        setupNowPlaying()
         setupObservers()
 
         // Load two distinct built-in grooves so user can mix immediately
         deckA.loadDemoTrack(.houseGroove)
         deckB.loadDemoTrack(.technoPulse)
 
+        pushNowPlayingUpdate()
         startTimer()
     }
 
@@ -42,6 +50,7 @@ final class DJEngine: ObservableObject {
         #if os(iOS)
         do {
             let session = AVAudioSession.sharedInstance()
+            // Keep options empty (no .mixWithOthers) so iOS registers SpinDeck on Lock Screen & Control Center!
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
             audioErrorMessage = nil
@@ -57,7 +66,6 @@ final class DJEngine: ObservableObject {
         engine.connect(mainMixer, to: engine.outputNode, format: format)
 
         // Rock-solid linear graph: DeckA/B AVAudioSourceNode -> mainMixer -> outputNode
-        // Post-fader EQ, Reverb, Echo, and AI Stems run sample-accurately inside each DeckRenderCore.
         deckA.attach(to: engine, mainMixer: mainMixer)
         deckB.attach(to: engine, mainMixer: mainMixer)
 
@@ -89,6 +97,80 @@ final class DJEngine: ObservableObject {
         deckB.onVolumeNeedsUpdate = { [weak self] in self?.updateMixVolumes() }
         deckA.onBeforePlay = { [weak self] in self?.ensureEngineRunning() }
         deckB.onBeforePlay = { [weak self] in self?.ensureEngineRunning() }
+        deckA.onStateChanged = { [weak self] in
+            if self?.deckA.isPlaying == true { self?.lastActiveDeckID = .a }
+            self?.pushNowPlayingUpdate()
+        }
+        deckB.onStateChanged = { [weak self] in
+            if self?.deckB.isPlaying == true { self?.lastActiveDeckID = .b }
+            self?.pushNowPlayingUpdate()
+        }
+    }
+
+    private func setupNowPlaying() {
+        nowPlaying.configure()
+        nowPlaying.onPlay = { [weak self] in
+            guard let self else { return }
+            self.activeDeck().play()
+        }
+        nowPlaying.onPause = { [weak self] in
+            guard let self else { return }
+            if self.deckA.isPlaying { self.deckA.pause() }
+            if self.deckB.isPlaying { self.deckB.pause() }
+        }
+        nowPlaying.onTogglePlayPause = { [weak self] in
+            guard let self else { return }
+            if self.deckA.isPlaying || self.deckB.isPlaying {
+                if self.deckA.isPlaying { self.deckA.pause() }
+                if self.deckB.isPlaying { self.deckB.pause() }
+            } else {
+                self.activeDeck().play()
+            }
+        }
+        nowPlaying.onSeek = { [weak self] targetTime in
+            self?.activeDeck().seek(to: targetTime)
+        }
+        nowPlaying.onSkipForward = { [weak self] interval in
+            guard let self else { return }
+            let deck = self.activeDeck()
+            deck.seek(to: deck.currentTime + interval)
+        }
+        nowPlaying.onSkipBackward = { [weak self] interval in
+            guard let self else { return }
+            let deck = self.activeDeck()
+            deck.seek(to: deck.currentTime - interval)
+        }
+    }
+
+    private func activeDeck() -> DeckController {
+        if deckA.isPlaying && !deckB.isPlaying {
+            lastActiveDeckID = .a
+            return deckA
+        }
+        if deckB.isPlaying && !deckA.isPlaying {
+            lastActiveDeckID = .b
+            return deckB
+        }
+        if deckA.isPlaying && deckB.isPlaying {
+            return crossfader <= 0 ? deckA : deckB
+        }
+        return lastActiveDeckID == .a ? deckA : deckB
+    }
+
+    func pushNowPlayingUpdate() {
+        let deck = activeDeck()
+        let title = deck.track?.title ?? "SpinDeck DJ"
+        let artist = deck.track?.artist ?? "SpinDeck DJ"
+        nowPlaying.update(
+            title: title,
+            artist: artist,
+            artworkPath: deck.track?.artworkPath,
+            duration: deck.duration,
+            elapsedTime: deck.currentTime,
+            playbackRate: deck.playbackRate,
+            isPlaying: deck.isPlaying
+        )
+        lastNowPlayingSync = Date()
     }
 
     private func setupObservers() {
@@ -120,6 +202,7 @@ final class DJEngine: ObservableObject {
                 guard let self else { return }
                 if type == .ended {
                     self.ensureEngineRunning()
+                    self.pushNowPlayingUpdate()
                 }
             }
         }
@@ -144,7 +227,6 @@ final class DJEngine: ObservableObject {
     }
 
     private func updateMixVolumes() {
-        // Equal-power crossfade curve passed into DeckRenderCore (post-fader sends keep FX tails ringing!)
         deckA.setChannelGain(deckA.channelVolume * crossfadeGain(for: .a))
         deckB.setChannelGain(deckB.channelVolume * crossfadeGain(for: .b))
     }
@@ -169,6 +251,10 @@ final class DJEngine: ObservableObject {
                 self.lastTickDate = now
                 self.deckA.tick(deltaTime: dt)
                 self.deckB.tick(deltaTime: dt)
+
+                if (self.deckA.isPlaying || self.deckB.isPlaying) && now.timeIntervalSince(self.lastNowPlayingSync) > 0.8 {
+                    self.pushNowPlayingUpdate()
+                }
             }
         }
     }

@@ -27,6 +27,8 @@
 	<string>Load downloaded non-DRM songs from your Music Library into SpinDeck DJ decks.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Optional audio input support.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Choose custom cover art images for songs in your SpinDeck library.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

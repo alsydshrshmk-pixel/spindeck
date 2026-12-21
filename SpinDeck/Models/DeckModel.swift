@@ -237,4 +237,6 @@ struct TrackInfo {
     var duration: TimeInterval
     var bpm: Double
     var waveform: [Float]
+    var artworkPath: String? = nil
+    var sourceFileKey: String? = nil
 }

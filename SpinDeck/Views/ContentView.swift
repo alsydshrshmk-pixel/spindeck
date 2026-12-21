@@ -173,10 +173,17 @@ struct ContentView: View {
                 libraryStore: libraryStore,
                 onPickFromFiles: { pickFromFiles(for: targetDeck) },
                 onPickFromMusicApp: { pickFromMusicApp(for: targetDeck) },
-                onSelectURL: { url in loadURL(url, into: targetDeck, persist: false) },
+                onSelectTrack: { item in
+                    loadURL(item.url, into: targetDeck, persist: false)
+                },
                 onSelectDemo: { preset in
                     let deck = targetDeck == .a ? engine.deckA : engine.deckB
                     deck.loadDemoTrack(preset)
+                },
+                onMetadataUpdated: { fileKey, title, artist, artworkPath in
+                    engine.deckA.updateTrackMetadata(fileKey: fileKey, title: title, artist: artist, artworkPath: artworkPath)
+                    engine.deckB.updateTrackMetadata(fileKey: fileKey, title: title, artist: artist, artworkPath: artworkPath)
+                    engine.pushNowPlayingUpdate()
                 }
             )
         }
@@ -226,8 +233,19 @@ struct ContentView: View {
                 urlToLoad = url
             }
 
+            let title = libraryStore.displayTitle(for: urlToLoad)
+            let artist = libraryStore.displayArtist(for: urlToLoad)
+            let artPath = libraryStore.artworkURL(for: urlToLoad)?.path
+            let fileKey = libraryStore.metadataKey(for: urlToLoad)
+
             do {
-                try await deck.loadFile(url: urlToLoad)
+                try await deck.loadFile(
+                    url: urlToLoad,
+                    displayTitle: title,
+                    displayArtist: artist,
+                    artworkPath: artPath,
+                    sourceFileKey: fileKey
+                )
             } catch {
                 importError = error.localizedDescription
             }

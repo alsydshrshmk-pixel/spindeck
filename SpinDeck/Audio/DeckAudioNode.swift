@@ -219,11 +219,18 @@ private final class DeckRenderCore: @unchecked Sendable {
                     playing = false
                 } else {
                     if aiReady, let vt = vTrack, let it = iTrack {
-                        // True CoreML AI stem mix (Vocals + Instrumental)
-                        let vs = vt.sampleInterpolated(at: pos)
-                        let ms = it.sampleInterpolated(at: pos)
-                        rawL = vs.0 * vocLvl + ms.0 * musLvl
-                        rawR = vs.1 * vocLvl + ms.1 * musLvl
+                        if abs(vocLvl - musLvl) < 0.015 {
+                            // Full balanced mix -> use pristine original track (zero dual-model phasing!)
+                            let s = t.sampleInterpolated(at: pos)
+                            rawL = s.0 * vocLvl
+                            rawR = s.1 * vocLvl
+                        } else {
+                            // Hybrid Dual-AI stems: Voc_FT vocals + Inst_HQ_3 instrumental
+                            let vs = vt.sampleInterpolated(at: pos)
+                            let ms = it.sampleInterpolated(at: pos)
+                            rawL = vs.0 * vocLvl + ms.0 * musLvl
+                            rawR = vs.1 * vocLvl + ms.1 * musLvl
+                        }
                     } else {
                         let s = t.sampleInterpolated(at: pos)
                         if abs(vocLvl - musLvl) > 0.015 {
@@ -474,6 +481,7 @@ final class DeckController: ObservableObject, Identifiable {
 
     var onVolumeNeedsUpdate: (() -> Void)?
     var onBeforePlay: (() -> Void)?
+    var onStateChanged: (() -> Void)?
 
     private var currentMixTrack: RawStereoTrack?
     private var currentTrackCacheKey: String = ""
@@ -529,61 +537,69 @@ final class DeckController: ObservableObject, Identifiable {
         musicLevel = min(1.0, max(0.0, music))
     }
 
+    @Published var stemPhaseLabel: String = ""
+
     func handleStemSelectionChanged() {
         stemError = nil
         guard currentMixTrack != nil else {
             isAIStemsReady = false
             activeAIModel = nil
+            stemPhaseLabel = ""
             return
         }
-        if let cached = NeuralStemSeparator.shared.cachedStemsIfExists(
+        // Automatically check if BOTH optimal stems (Voc FT vocals + Inst HQ 3 music) are already cached
+        if let vocCache = NeuralStemSeparator.shared.cachedStemsIfExists(
             cacheKey: currentTrackCacheKey,
-            model: selectedStemModel,
+            model: .vocFT,
             denoise: useStemDenoise
         ),
-           let voc = RawStereoTrack(leftURL: cached.vocalsLeftURL, rightURL: cached.vocalsRightURL),
-           let inst = RawStereoTrack(leftURL: cached.instLeftURL, rightURL: cached.instRightURL) {
+           let instCache = NeuralStemSeparator.shared.cachedStemsIfExists(
+            cacheKey: currentTrackCacheKey,
+            model: .instHQ,
+            denoise: useStemDenoise
+        ),
+           let voc = RawStereoTrack(leftURL: vocCache.vocalsLeftURL, rightURL: vocCache.vocalsRightURL),
+           let inst = RawStereoTrack(leftURL: instCache.instLeftURL, rightURL: instCache.instRightURL) {
             renderCore.withLock {
                 renderCore.vocalTrack = voc
                 renderCore.instTrack = inst
                 renderCore.hasAIStems = true
             }
             isAIStemsReady = true
-            activeAIModel = selectedStemModel
+            activeAIModel = .vocFT
             stemSeparationProgress = 1.0
+            stemPhaseLabel = "Voc FT + Inst HQ 3"
         } else {
-            // Keep currently loaded stems only if they match the newly selected model
-            if activeAIModel != selectedStemModel {
-                renderCore.withLock {
-                    renderCore.vocalTrack = nil
-                    renderCore.instTrack = nil
-                    renderCore.hasAIStems = false
-                }
-                isAIStemsReady = false
-                activeAIModel = nil
-                stemSeparationProgress = 0.0
+            renderCore.withLock {
+                renderCore.vocalTrack = nil
+                renderCore.instTrack = nil
+                renderCore.hasAIStems = false
             }
+            isAIStemsReady = false
+            activeAIModel = nil
+            stemSeparationProgress = 0.0
+            stemPhaseLabel = ""
         }
     }
 
+    /// Runs BOTH optimal models automatically in one tap:
+    /// - Vocals stem  <- UVR-MDX-NET-Voc_FT (cleanest vocal isolation)
+    /// - Music stem   <- UVR-MDX-NET-Inst_HQ_3 (cleanest instrumental isolation)
     func runAISeparation() {
         guard let mix = currentMixTrack, !isSeparatingStems else { return }
+        if isAIStemsReady { return }
 
-        let chosenModel = selectedStemModel
         let denoise = useStemDenoise
-
-        if isAIStemsReady && activeAIModel == chosenModel {
-            return
-        }
-
-        guard NeuralStemSeparator.shared.isModelAvailable(chosenModel) else {
-            stemError = "\(chosenModel.shortName) model is not bundled in this build."
+        guard NeuralStemSeparator.shared.isModelAvailable(.vocFT),
+              NeuralStemSeparator.shared.isModelAvailable(.instHQ) else {
+            stemError = "Dual AI models (Voc FT + Inst HQ 3) are missing from this build."
             return
         }
 
         separationTask?.cancel()
         isSeparatingStems = true
         stemSeparationProgress = 0.02
+        stemPhaseLabel = "Vocals (Voc FT)"
         stemError = nil
         let cacheKey = currentTrackCacheKey
         let thisGen = loadGeneration
@@ -594,44 +610,70 @@ final class DeckController: ObservableObject, Identifiable {
                     mix.readPlanarArrays()
                 }.value
 
-                let result = try await Task.detached(priority: .userInitiated) {
+                // Phase 1 (0% -> 50%): Best Vocals model (UVR-MDX-NET-Voc_FT)
+                let vocResult = try await Task.detached(priority: .userInitiated) {
                     try await NeuralStemSeparator.shared.separate(
                         left: leftArr,
                         right: rightArr,
                         cacheKey: cacheKey,
-                        modelOption: chosenModel,
+                        modelOption: .vocFT,
                         denoise: denoise
                     ) { progress in
                         Task { @MainActor [weak self] in
                             guard let self, self.loadGeneration == thisGen else { return }
-                            self.stemSeparationProgress = progress
+                            self.stemPhaseLabel = "Vocals (Voc FT)"
+                            self.stemSeparationProgress = progress * 0.50
                         }
                     }
                 }.value
 
                 guard let self, self.loadGeneration == thisGen else { return }
 
-                if let voc = RawStereoTrack(leftURL: result.vocalsLeftURL, rightURL: result.vocalsRightURL),
-                   let inst = RawStereoTrack(leftURL: result.instLeftURL, rightURL: result.instRightURL) {
+                // Phase 2 (50% -> 100%): Best Music / Instrumental model (UVR-MDX-NET-Inst_HQ_3)
+                self.stemPhaseLabel = "Music (Inst HQ 3)"
+                let instResult = try await Task.detached(priority: .userInitiated) {
+                    try await NeuralStemSeparator.shared.separate(
+                        left: leftArr,
+                        right: rightArr,
+                        cacheKey: cacheKey,
+                        modelOption: .instHQ,
+                        denoise: denoise
+                    ) { progress in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.loadGeneration == thisGen else { return }
+                            self.stemPhaseLabel = "Music (Inst HQ 3)"
+                            self.stemSeparationProgress = 0.50 + progress * 0.50
+                        }
+                    }
+                }.value
+
+                guard self.loadGeneration == thisGen else { return }
+
+                // Combine the BEST stem from each model!
+                if let voc = RawStereoTrack(leftURL: vocResult.vocalsLeftURL, rightURL: vocResult.vocalsRightURL),
+                   let inst = RawStereoTrack(leftURL: instResult.instLeftURL, rightURL: instResult.instRightURL) {
                     self.renderCore.withLock {
                         self.renderCore.vocalTrack = voc
                         self.renderCore.instTrack = inst
                         self.renderCore.hasAIStems = true
                     }
                     self.isAIStemsReady = true
-                    self.activeAIModel = chosenModel
+                    self.activeAIModel = .vocFT
                     self.stemSeparationProgress = 1.0
+                    self.stemPhaseLabel = "Voc FT + Inst HQ 3"
                 } else {
-                    self.stemError = "Could not map separated stem files."
+                    self.stemError = "Could not map hybrid AI stem files."
                 }
                 self.isSeparatingStems = false
             } catch is CancellationError {
                 guard let self, self.loadGeneration == thisGen else { return }
                 self.isSeparatingStems = false
+                self.stemPhaseLabel = ""
             } catch {
                 guard let self, self.loadGeneration == thisGen else { return }
                 self.stemError = error.localizedDescription
                 self.isSeparatingStems = false
+                self.stemPhaseLabel = ""
             }
         }
     }
@@ -724,11 +766,18 @@ final class DeckController: ObservableObject, Identifiable {
 
     // MARK: - Loading Audio (Multi-Format -> Memory-Mapped Planar Float32)
 
-    func loadFile(url: URL) async throws {
+    func loadFile(
+        url: URL,
+        displayTitle: String? = nil,
+        displayArtist: String? = nil,
+        artworkPath: String? = nil,
+        sourceFileKey: String? = nil
+    ) async throws {
         loadGeneration += 1
         let thisGen = loadGeneration
         separationTask?.cancel()
         isSeparatingStems = false
+        stemPhaseLabel = ""
         isLoading = true
         loadError = nil
         stemError = nil
@@ -806,6 +855,7 @@ final class DeckController: ObservableObject, Identifiable {
         self.isAIStemsReady = false
         self.activeAIModel = nil
         self.stemSeparationProgress = 0.0
+        self.stemPhaseLabel = ""
 
         renderCore.withLock {
             renderCore.mixTrack = mapped
@@ -821,15 +871,35 @@ final class DeckController: ObservableObject, Identifiable {
             renderCore.didReachEnd = false
         }
 
-        let name = url.deletingPathExtension().lastPathComponent
+        let cleanTitle = displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (cleanTitle?.isEmpty == false ? cleanTitle! : url.deletingPathExtension().lastPathComponent)
+        let artist = (displayArtist?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? displayArtist!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "SpinDeck Audio"
         self.track = TrackInfo(
-            title: name,
-            artist: "Files Audio",
+            title: title,
+            artist: artist,
             duration: decoded.duration,
             bpm: decoded.bpm,
-            waveform: decoded.waveform
+            waveform: decoded.waveform,
+            artworkPath: artworkPath,
+            sourceFileKey: sourceFileKey ?? url.lastPathComponent
         )
+        // Auto-restore cached hybrid AI stems if previously computed!
+        handleStemSelectionChanged()
         updateEchoDelayTime()
+        onStateChanged?()
+    }
+
+    func updateTrackMetadata(fileKey: String, title: String, artist: String, artworkPath: String?) {
+        guard var current = track, current.sourceFileKey == fileKey else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        current.title = cleanTitle.isEmpty ? current.title : cleanTitle
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        current.artist = cleanArtist.isEmpty ? "SpinDeck Audio" : cleanArtist
+        current.artworkPath = artworkPath
+        track = current
+        onStateChanged?()
     }
 
     func loadDemoTrack(_ preset: DemoTrackPreset) {
@@ -927,7 +997,9 @@ final class DeckController: ObservableObject, Identifiable {
             bpm: preset.bpm,
             waveform: waveform
         )
+        stemPhaseLabel = ""
         updateEchoDelayTime()
+        onStateChanged?()
     }
 
     // MARK: - Transport
@@ -951,6 +1023,7 @@ final class DeckController: ObservableObject, Identifiable {
             renderCore.isPlaying = true
         }
         isPlaying = true
+        onStateChanged?()
     }
 
     func pause() {
@@ -958,6 +1031,7 @@ final class DeckController: ObservableObject, Identifiable {
             renderCore.isPlaying = false
         }
         isPlaying = false
+        onStateChanged?()
     }
 
     func stop() {
@@ -968,6 +1042,7 @@ final class DeckController: ObservableObject, Identifiable {
         }
         isPlaying = false
         currentTime = 0
+        onStateChanged?()
     }
 
     func seek(to time: TimeInterval) {
@@ -979,6 +1054,7 @@ final class DeckController: ObservableObject, Identifiable {
             renderCore.playhead = frame
             renderCore.didReachEnd = false
         }
+        onStateChanged?()
     }
 
     func cueReturn() {
