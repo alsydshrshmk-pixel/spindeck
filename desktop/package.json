@@ -1,7 +1,7 @@
 {
   "name": "spindeck-desktop",
   "productName": "SpinDeck",
-  "version": "2.3.2",
+  "version": "2.3.3",
   "description": "SpinDeck Desktop — Dual-Deck DJ Booth, Apple Music-style Player, Smart Library & Native Arabic/English Downloader",
   "main": "src/main/main.js",
   "author": "SpinDeck",
