@@ -52,6 +52,28 @@ struct StemMixerView: View {
 
                 Spacer(minLength: 4)
 
+                // Auto-Split on track load toggle chip (ON by default)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    deck.autoSplitEnabled.toggle()
+                } label: {
+                    HStack(spacing: 2.5) {
+                        Image(systemName: deck.autoSplitEnabled ? "arrow.triangle.2.circlepath" : "hand.tap")
+                            .font(.system(size: 7.5))
+                        Text("AUTO")
+                            .font(.system(size: 7.5, weight: .black, design: .monospaced))
+                    }
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 4)
+                    .background(deck.autoSplitEnabled ? Color.cyan.opacity(0.28) : Color.white.opacity(0.08))
+                    .foregroundColor(deck.autoSplitEnabled ? .cyan : .gray)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(deck.autoSplitEnabled ? Color.cyan.opacity(0.65) : Color.white.opacity(0.10), lineWidth: 0.8)
+                    )
+                    .cornerRadius(6)
+                }
+
                 // HQ Denoise (Shift-Trick) toggle chip
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()

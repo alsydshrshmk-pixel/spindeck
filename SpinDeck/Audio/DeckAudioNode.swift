@@ -385,6 +385,14 @@ final class DeckController: ObservableObject, Identifiable {
     @Published var useStemDenoise: Bool = false {
         didSet { handleStemSelectionChanged() }
     }
+    @Published var autoSplitEnabled: Bool = UserDefaults.standard.object(forKey: "spindeck.autoSplitEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoSplitEnabled, forKey: "spindeck.autoSplitEnabled")
+            if autoSplitEnabled && hasPlayableAudio && !isLoading && !isAIStemsReady && !isSeparatingStems {
+                runAISeparation()
+            }
+        }
+    }
     @Published var isSeparatingStems: Bool = false
     @Published var stemSeparationProgress: Float = 0.0
     @Published var stemError: String?
@@ -942,8 +950,11 @@ final class DeckController: ObservableObject, Identifiable {
             artworkPath: artworkPath,
             sourceFileKey: sourceFileKey ?? url.lastPathComponent
         )
-        // Auto-restore cached hybrid AI stems if previously computed!
+        // Auto-restore cached hybrid AI stems if previously computed; otherwise auto-split immediately when enabled.
         handleStemSelectionChanged()
+        if autoSplitEnabled && !isAIStemsReady && !isSeparatingStems && hasPlayableAudio {
+            runAISeparation()
+        }
         updateEchoDelayTime()
         onStateChanged?()
     }
