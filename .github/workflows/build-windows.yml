@@ -1,0 +1,45 @@
+name: Build SpinDeck Windows Desktop (.exe)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build Windows Portable & Installer (.exe)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run build:win
+
+      - name: List built executables
+        shell: bash
+        run: ls -lh dist/*.exe
+
+      - name: Upload SpinDeck-Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpinDeck-Windows
+          path: desktop/dist/*.exe
+          if-no-files-found: error
+          retention-days: 30

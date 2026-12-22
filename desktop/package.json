@@ -1,0 +1,58 @@
+{
+  "name": "spindeck-desktop",
+  "productName": "SpinDeck",
+  "version": "2.3.2",
+  "description": "SpinDeck Desktop — Dual-Deck DJ Booth, Apple Music-style Player, Smart Library & Native Arabic/English Downloader",
+  "main": "src/main/main.js",
+  "author": "SpinDeck",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win --x64"
+  },
+  "dependencies": {
+    "node-id3": "^0.2.9"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.spindeck.desktop",
+    "productName": "SpinDeck",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-Portable.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "SpinDeck",
+      "artifactName": "${productName}-${version}-Setup.${ext}"
+    }
+  }
+}
